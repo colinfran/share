@@ -2,53 +2,68 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  CHUNK_BYTES,
+  MAX_BATCH_FILES,
+  MAX_BUFFERED_BYTES,
   MAX_IMAGE_BYTES,
+  PREVIEWABLE_TYPES,
+  SHA256_HEX,
+  sniffImageType,
+  validateImageBatch,
+  type DataChannelMessage,
+  type ImageType,
   type OfferedImage,
 } from "@imageshare/protocol";
 import { authClient } from "@/lib/auth-client";
 
-type Receiver = { clientId: string; label: string; available: boolean };
-type Incoming = {
-  transferId: string;
-  senderClientId: string;
-  files: OfferedImage[];
-};
-type ReceivedImage = {
-  url?: string;
-  type: string;
-  size: number;
-  previewable: boolean;
-};
+type DeviceStatus = "ready" | "busy" | "away";
+type Device = { clientId: string; label: string; status: DeviceStatus };
+type SelectedImage = { file: File; type: ImageType; size: number };
+type Incoming = { transferId: string; fromLabel: string; files: OfferedImage[] };
+/** The one transfer this tab is part of, if any. */
+type Transfer =
+  | {
+      id: string;
+      direction: "send";
+      peerLabel: string;
+      images: SelectedImage[];
+      /** The server accepted the request and forwarded it to the receiver. */
+      requested: boolean;
+    }
+  | { id: string; direction: "receive"; peerLabel: string; files: OfferedImage[] };
+type ReceivedImage = { url: string; type: ImageType; size: number; previewable: boolean };
 type CurrentFile = {
   index: number;
   size: number;
-  type: string;
+  type: ImageType;
   sha256: string;
   received: number;
   parts: ArrayBuffer[];
 };
+type AckWaiter = { index: number; resolve: () => void; reject: (reason: Error) => void };
 
-function sniffImageType(bytes: Uint8Array) {
-  const ascii = (start: number, length: number) =>
-    String.fromCharCode(...bytes.slice(start, start + length));
-  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
-    return "image/jpeg";
-  }
-  if (ascii(0, 8) === "\x89PNG\r\n\x1a\n") return "image/png";
-  if (ascii(0, 4) === "GIF8") return "image/gif";
-  if (ascii(0, 4) === "RIFF" && ascii(8, 4) === "WEBP") return "image/webp";
-  if (ascii(4, 4) === "ftyp") {
-    const brand = ascii(8, 4);
-    if (["heic", "heix", "hevc", "hevx"].includes(brand)) return "image/heic";
-    if (["mif1", "msf1"].includes(brand)) return "image/heif";
-  }
-  return undefined;
-}
+const DEVICE_STATUS_TEXT: Record<DeviceStatus, string> = {
+  ready: "Ready",
+  busy: "Busy with another transfer",
+  away: "In the background. Open ImageShare there to send to it.",
+};
 
-const HASH_PATTERN = /^[a-f0-9]{64}$/;
+const CANCEL_REASONS: Record<string, string> = {
+  rejected: "The other device declined.",
+  accept_timeout: "The request expired before it was accepted.",
+  peer_disconnected: "The other device disconnected.",
+  cancelled: "The transfer was cancelled.",
+};
+
+/** Thrown to unwind a send or receive after the transfer ended; never shown. */
+class TransferEnded extends Error {}
 
 function bytesLabel(bytes: number) {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+}
+
+function imagesLabel(count: number) {
+  return `${count} image${count === 1 ? "" : "s"}`;
 }
 
 function hex(bytes: ArrayBuffer) {
@@ -57,24 +72,107 @@ function hex(bytes: ArrayBuffer) {
   ).join("");
 }
 
+/** Running from the home screen rather than in a browser tab. */
+function isStandalone() {
+  return (
+    window.matchMedia("(display-mode: standalone)").matches ||
+    (navigator as Navigator & { standalone?: boolean }).standalone === true
+  );
+}
+
+function deviceLabel() {
+  const ua = navigator.userAgent;
+  const browser = /Edg(A|iOS)?\//.test(ua)
+    ? "Edge"
+    : /Firefox\/|FxiOS\//.test(ua)
+      ? "Firefox"
+      : /Chrome\/|CriOS\//.test(ua)
+        ? "Chrome"
+        : /Safari\//.test(ua)
+          ? "Safari"
+          : "Browser";
+  const os = /iPhone/.test(ua)
+    ? "iPhone"
+    : /iPad/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1)
+      ? "iPad"
+      : /Android/.test(ua)
+        ? "Android"
+        : /Macintosh|Mac OS X/.test(ua)
+          ? "Mac"
+          : /Windows/.test(ua)
+            ? "Windows"
+            : /CrOS/.test(ua)
+              ? "ChromeOS"
+              : /Linux/.test(ua)
+                ? "Linux"
+                : "this device";
+  return isStandalone() ? `ImageShare app on ${os}` : `${browser} on ${os}`;
+}
+
+/** Resolves once the channel's send buffer drains below its low threshold. */
+function drained(channel: RTCDataChannel) {
+  return new Promise<void>((resolve, reject) => {
+    const cleanup = () => {
+      channel.removeEventListener("bufferedamountlow", onLow);
+      channel.removeEventListener("close", onClose);
+    };
+    const onLow = () => {
+      cleanup();
+      resolve();
+    };
+    const onClose = () => {
+      cleanup();
+      reject(new Error("The connection closed while sending."));
+    };
+    channel.addEventListener("bufferedamountlow", onLow);
+    channel.addEventListener("close", onClose);
+  });
+}
+
 export default function ImageShare() {
   const session = authClient.useSession();
+  const userId = session.data?.user.id;
+
+  // Sign-in
+  const [standalone, setStandalone] = useState(false);
+  const [preferCode, setPreferCode] = useState(false);
   const [email, setEmail] = useState("");
+  const [code, setCode] = useState("");
+  const [codeSent, setCodeSent] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
   const [notice, setNotice] = useState("");
+
+  // Sharing
   const [error, setError] = useState("");
-  const [receivers, setReceivers] = useState<Receiver[]>([]);
+  const [status, setStatus] = useState("");
+  const [connected, setConnected] = useState(false);
+  const [selfLabel, setSelfLabel] = useState("");
+  const [devices, setDevices] = useState<Device[]>([]);
+  const [selected, setSelected] = useState<SelectedImage[]>([]);
   const [incoming, setIncoming] = useState<Incoming>();
+  const [active, setActive] = useState<{ direction: "send" | "receive" }>();
   const [images, setImages] = useState<ReceivedImage[]>([]);
-  const [transferStatus, setTransferStatus] = useState("");
+
   const socketRef = useRef<WebSocket | undefined>(undefined);
   const peerRef = useRef<RTCPeerConnection | undefined>(undefined);
   const channelRef = useRef<RTCDataChannel | undefined>(undefined);
-  const transferRef = useRef<Incoming | undefined>(undefined);
+  const transferRef = useRef<Transfer | undefined>(undefined);
+  const iceQueueRef = useRef<RTCIceCandidateInit[]>([]);
   const currentFileRef = useRef<CurrentFile | undefined>(undefined);
   const receivedCountRef = useRef(0);
   const dataQueueRef = useRef(Promise.resolve());
-  const iceQueueRef = useRef<RTCIceCandidateInit[]>([]);
+  const ackRef = useRef<AckWaiter | undefined>(undefined);
   const imageUrlsRef = useRef<string[]>([]);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const codeMode = standalone || preferCode;
+  const signalingHTTPOrigin =
+    process.env.NEXT_PUBLIC_SIGNALING_HTTP_URL ??
+    (typeof window === "undefined" ? "" : window.location.origin);
+
+  useEffect(() => {
+    setStandalone(isStandalone());
+  }, []);
 
   const send = useCallback((message: Record<string, unknown>) => {
     const socket = socketRef.current;
@@ -83,10 +181,6 @@ export default function ImageShare() {
     }
   }, []);
 
-  const signalingHTTPOrigin =
-    process.env.NEXT_PUBLIC_SIGNALING_HTTP_URL ??
-    (typeof window === "undefined" ? "" : window.location.origin);
-
   const disposePeer = useCallback(() => {
     channelRef.current?.close();
     peerRef.current?.close();
@@ -94,19 +188,87 @@ export default function ImageShare() {
     peerRef.current = undefined;
     currentFileRef.current = undefined;
     iceQueueRef.current = [];
+    ackRef.current?.reject(new TransferEnded());
+    ackRef.current = undefined;
   }, []);
+
+  /** Forgets the current transfer on this side. */
+  const endTransfer = useCallback(
+    (message: string) => {
+      transferRef.current = undefined;
+      disposePeer();
+      setIncoming(undefined);
+      setActive(undefined);
+      setStatus(message);
+    },
+    [disposePeer],
+  );
+
+  /** Stops the transfer after a local failure and tells the other side. */
+  const failTransfer = useCallback(
+    (transferId: string, reason: unknown) => {
+      if (reason instanceof TransferEnded || transferRef.current?.id !== transferId) {
+        return;
+      }
+      setError(reason instanceof Error ? reason.message : "The transfer failed.");
+      send({ type: "transfer.cancel", transferId });
+      endTransfer("Transfer stopped.");
+    },
+    [endTransfer, send],
+  );
+
+  const flushIce = useCallback(async (peer: RTCPeerConnection) => {
+    const queued = iceQueueRef.current;
+    iceQueueRef.current = [];
+    for (const candidate of queued) await peer.addIceCandidate(candidate);
+  }, []);
+
+  const createPeer = useCallback(
+    async (transferId: string) => {
+      const response = await fetch(new URL("/api/ice-config", signalingHTTPOrigin), {
+        method: "POST",
+        cache: "no-store",
+        credentials: "include",
+      });
+      if (!response.ok) throw new Error("Could not get connection settings.");
+      const iceServers = (await response.json()) as RTCIceServer[];
+      if (transferRef.current?.id !== transferId) throw new TransferEnded();
+
+      const peer = new RTCPeerConnection({ iceServers });
+      peerRef.current = peer;
+      peer.onicecandidate = (event) => {
+        if (event.candidate) {
+          send({ type: "rtc.ice", transferId, candidate: event.candidate.toJSON() });
+        }
+      };
+      peer.onconnectionstatechange = () => {
+        if (peer.connectionState === "failed") {
+          failTransfer(
+            transferId,
+            new Error("Could not connect to the other device. Check that both are online."),
+          );
+        }
+      };
+      return peer;
+    },
+    [failTransfer, send, signalingHTTPOrigin],
+  );
+
+  // ---- Receiving -----------------------------------------------------------
 
   const handleData = useCallback(
     async (data: string | ArrayBuffer) => {
+      const transfer = transferRef.current;
+      if (transfer?.direction !== "receive") throw new TransferEnded();
+
       if (typeof data !== "string") {
         const current = currentFileRef.current;
         if (!current) throw new Error("Received image data without a manifest.");
-        const chunk = data;
-        current.received += chunk.byteLength;
+        current.received += data.byteLength;
         if (current.received > current.size) {
           throw new Error("Received more image data than declared.");
         }
-        current.parts.push(chunk);
+        current.parts.push(data);
         return;
       }
 
@@ -117,17 +279,14 @@ export default function ImageShare() {
           typeof message.size !== "number" ||
           typeof message.mime !== "string" ||
           typeof message.sha256 !== "string" ||
-          !HASH_PATTERN.test(message.sha256) ||
+          !SHA256_HEX.test(message.sha256) ||
           !Number.isSafeInteger(message.size) ||
           message.size <= 0 ||
           message.size > MAX_IMAGE_BYTES
         ) {
           throw new Error("The sender provided an invalid image manifest.");
         }
-        const expected =
-          typeof message.index === "number"
-            ? transferRef.current?.files[message.index]
-            : undefined;
+        const expected = transfer.files[message.index];
         if (
           !expected ||
           message.index !== receivedCountRef.current ||
@@ -140,7 +299,7 @@ export default function ImageShare() {
         currentFileRef.current = {
           index: message.index,
           size: message.size,
-          type: message.mime,
+          type: expected.type,
           sha256: message.sha256,
           received: 0,
           parts: [],
@@ -154,23 +313,15 @@ export default function ImageShare() {
           throw new Error("The received image is incomplete.");
         }
         const blob = new Blob(current.parts, { type: current.type });
-        const firstChunk = current.parts[0];
-        if (!firstChunk || sniffImageType(new Uint8Array(firstChunk)) !== current.type) {
+        const head = new Uint8Array(await blob.slice(0, 16).arrayBuffer());
+        if (sniffImageType(head) !== current.type) {
           throw new Error("The image bytes do not match the declared format.");
         }
-        const digest = hex(
-          await crypto.subtle.digest("SHA-256", await blob.arrayBuffer()),
-        );
+        const digest = hex(await crypto.subtle.digest("SHA-256", await blob.arrayBuffer()));
         if (digest !== current.sha256) {
           throw new Error("Image integrity verification failed.");
         }
 
-        const previewable = [
-          "image/jpeg",
-          "image/png",
-          "image/gif",
-          "image/webp",
-        ].includes(current.type);
         const url = URL.createObjectURL(blob);
         imageUrlsRef.current.push(url);
         setImages((previous) => [
@@ -179,11 +330,11 @@ export default function ImageShare() {
             url,
             type: current.type,
             size: current.size,
-            previewable,
+            previewable: PREVIEWABLE_TYPES.includes(current.type),
           },
         ]);
         channelRef.current?.send(
-          JSON.stringify({ type: "file-ack", index: current.index }),
+          JSON.stringify({ type: "file-ack", index: current.index } satisfies DataChannelMessage),
         );
         receivedCountRef.current += 1;
         currentFileRef.current = undefined;
@@ -191,246 +342,476 @@ export default function ImageShare() {
       }
 
       if (message.type === "batch-end") {
-        const transfer = transferRef.current;
-        if (!transfer) throw new Error("No active transfer.");
         if (receivedCountRef.current !== transfer.files.length) {
           throw new Error("The batch ended before all images were verified.");
         }
-        send({ type: "transfer.complete", transferId: transfer.transferId });
-        setTransferStatus("Transfer complete.");
+        send({ type: "transfer.complete", transferId: transfer.id });
       }
     },
     [send],
   );
 
-  const connectPeer = useCallback(async () => {
-    const response = await fetch(
-      new URL("/api/ice-config", signalingHTTPOrigin),
-      {
-      method: "POST",
-      cache: "no-store",
-        credentials: "include",
-      },
-    );
-    if (!response.ok) throw new Error("Could not retrieve ICE configuration.");
-    const iceServers = (await response.json()) as RTCIceServer[];
-    disposePeer();
+  const answerOffer = useCallback(
+    async (transferId: string, description: RTCSessionDescriptionInit) => {
+      const peer = await createPeer(transferId);
+      peer.ondatachannel = (event) => {
+        const channel = event.channel;
+        channel.binaryType = "arraybuffer";
+        channelRef.current = channel;
+        channel.onopen = () => setStatus("Receiving images…");
+        channel.onmessage = (message: MessageEvent<string | ArrayBuffer>) => {
+          dataQueueRef.current = dataQueueRef.current
+            .then(() => handleData(message.data))
+            .catch((reason: unknown) => failTransfer(transferId, reason));
+        };
+      };
+      await peer.setRemoteDescription(description);
+      await flushIce(peer);
+      await peer.setLocalDescription(await peer.createAnswer());
+      send({ type: "rtc.answer", transferId, description: peer.localDescription });
+    },
+    [createPeer, failTransfer, flushIce, handleData, send],
+  );
 
-    const peer = new RTCPeerConnection({ iceServers });
-    peerRef.current = peer;
-    peer.onicecandidate = (event) => {
-      if (event.candidate) {
-        send({
-          type: "rtc.ice",
-          transferId: transferRef.current?.transferId,
-          candidate: event.candidate.toJSON(),
+  // ---- Sending -------------------------------------------------------------
+
+  const sendBatch = useCallback(
+    async (transferId: string, channel: RTCDataChannel) => {
+      const transfer = transferRef.current;
+      if (transfer?.id !== transferId || transfer.direction !== "send") {
+        throw new TransferEnded();
+      }
+      const totalBytes = transfer.images.reduce((sum, image) => sum + image.size, 0);
+      let completed = 0;
+      let lastReport = 0;
+      const report = (sent: number, force = false) => {
+        const now = performance.now();
+        if (!force && now - lastReport < 250) return;
+        lastReport = now;
+        setStatus(
+          `Sending ${bytesLabel(sent)} of ${bytesLabel(totalBytes)}… Keep this page open.`,
+        );
+        send({ type: "transfer.progress", transferId, bytesTransferred: sent, totalBytes });
+      };
+
+      for (const [index, image] of transfer.images.entries()) {
+        const bytes = await image.file.arrayBuffer();
+        if (bytes.byteLength !== image.size) {
+          throw new Error(`${image.file.name} changed after it was selected.`);
+        }
+        const sha256 = hex(await crypto.subtle.digest("SHA-256", bytes));
+        channel.send(
+          JSON.stringify({
+            type: "file-start",
+            index,
+            size: image.size,
+            mime: image.type,
+            sha256,
+          } satisfies DataChannelMessage),
+        );
+        for (let offset = 0; offset < bytes.byteLength; offset += CHUNK_BYTES) {
+          if (transferRef.current?.id !== transferId) throw new TransferEnded();
+          if (channel.readyState !== "open") {
+            throw new Error("The connection closed while sending.");
+          }
+          if (channel.bufferedAmount > MAX_BUFFERED_BYTES) await drained(channel);
+          channel.send(bytes.slice(offset, offset + CHUNK_BYTES));
+          report(completed + Math.min(offset + CHUNK_BYTES, bytes.byteLength));
+        }
+        const acknowledged = new Promise<void>((resolve, reject) => {
+          ackRef.current = { index, resolve, reject };
         });
+        channel.send(JSON.stringify({ type: "file-end" } satisfies DataChannelMessage));
+        await acknowledged;
+        completed += image.size;
+        report(completed, true);
       }
-    };
-    peer.ondatachannel = (event) => {
-      const channel = event.channel;
+      channel.send(JSON.stringify({ type: "batch-end" } satisfies DataChannelMessage));
+      setStatus("Waiting for the other device to finish verifying…");
+    },
+    [send],
+  );
+
+  const startOffer = useCallback(
+    async (transferId: string) => {
+      const peer = await createPeer(transferId);
+      const channel = peer.createDataChannel("imageshare-images", { ordered: true });
       channel.binaryType = "arraybuffer";
+      channel.bufferedAmountLowThreshold = MAX_BUFFERED_BYTES / 4;
       channelRef.current = channel;
-      channel.onmessage = (message) => {
-        dataQueueRef.current = dataQueueRef.current
-          .then(() => handleData(message.data))
-          .catch((reason: unknown) => {
-            const text =
-              reason instanceof Error ? reason.message : "Image receive failed.";
-            setError(text);
-            send({
-              type: "transfer.cancel",
-              transferId: transferRef.current?.transferId,
-              reason: "receive_failed",
-            });
-          });
+      channel.onmessage = (event: MessageEvent<string | ArrayBuffer>) => {
+        if (typeof event.data !== "string") return;
+        const message = JSON.parse(event.data) as Partial<DataChannelMessage>;
+        const waiter = ackRef.current;
+        if (message.type === "file-ack" && waiter && message.index === waiter.index) {
+          ackRef.current = undefined;
+          waiter.resolve();
+        }
       };
-      channel.onopen = () => setTransferStatus("Receiving images…");
-      channel.onclose = () => {
-        if (transferRef.current) setTransferStatus("Connection closed.");
+      channel.onopen = () => {
+        setStatus("Sending images… Keep this page open.");
+        void sendBatch(transferId, channel).catch((reason: unknown) =>
+          failTransfer(transferId, reason),
+        );
       };
-    };
-    peer.onconnectionstatechange = () => {
-      if (peer.connectionState === "failed" || peer.connectionState === "closed") {
-        setTransferStatus("Peer connection failed.");
+      await peer.setLocalDescription(await peer.createOffer());
+      send({ type: "rtc.offer", transferId, description: peer.localDescription });
+    },
+    [createPeer, failTransfer, send, sendBatch],
+  );
+
+  // ---- Signaling -----------------------------------------------------------
+
+  const handleSignal = useCallback(
+    (message: Record<string, unknown>) => {
+      const transfer = transferRef.current;
+      const current =
+        transfer && message.transferId === transfer.id ? transfer : undefined;
+
+      switch (message.type) {
+        case "hello":
+          setConnected(true);
+          return;
+        case "socket.closed":
+          setConnected(false);
+          setDevices([]);
+          if (transfer) {
+            setError("Lost the connection to ImageShare.");
+            endTransfer("Transfer stopped.");
+          }
+          return;
+        case "presence.snapshot":
+          setDevices(Array.isArray(message.devices) ? (message.devices as Device[]) : []);
+          return;
+        case "transfer.request": {
+          const transferId = message.transferId;
+          const files = Array.isArray(message.files) ? (message.files as OfferedImage[]) : [];
+          if (typeof transferId !== "string") return;
+          if (transfer || validateImageBatch(files)) {
+            send({ type: "transfer.reject", transferId });
+            return;
+          }
+          const fromLabel =
+            typeof message.fromLabel === "string" ? message.fromLabel : "Another device";
+          transferRef.current = { id: transferId, direction: "receive", peerLabel: fromLabel, files };
+          receivedCountRef.current = 0;
+          setError("");
+          setIncoming({ transferId, fromLabel, files });
+          setActive({ direction: "receive" });
+          setStatus("");
+          return;
+        }
+        case "transfer.requested":
+          if (current?.direction === "send") {
+            current.requested = true;
+            setStatus(`Waiting for ${current.peerLabel} to accept…`);
+          }
+          return;
+        case "transfer.accepted":
+          if (!current) return;
+          setStatus("Connecting…");
+          if (current.direction === "send") {
+            void startOffer(current.id).catch((reason: unknown) =>
+              failTransfer(current.id, reason),
+            );
+          }
+          return;
+        case "rtc.offer":
+          if (current?.direction === "receive") {
+            void answerOffer(
+              current.id,
+              message.description as RTCSessionDescriptionInit,
+            ).catch((reason: unknown) => failTransfer(current.id, reason));
+          }
+          return;
+        case "rtc.answer": {
+          const peer = peerRef.current;
+          if (current?.direction === "send" && peer) {
+            void peer
+              .setRemoteDescription(message.description as RTCSessionDescriptionInit)
+              .then(() => flushIce(peer))
+              .catch((reason: unknown) => failTransfer(current.id, reason));
+          }
+          return;
+        }
+        case "rtc.ice": {
+          if (!current) return;
+          const candidate = message.candidate as RTCIceCandidateInit;
+          const peer = peerRef.current;
+          if (peer?.remoteDescription) {
+            void peer.addIceCandidate(candidate).catch(() => undefined);
+          } else {
+            iceQueueRef.current.push(candidate);
+          }
+          return;
+        }
+        case "transfer.progress":
+          if (current?.direction === "receive") {
+            setStatus(
+              `Receiving ${bytesLabel(Number(message.bytesTransferred) || 0)} of ${bytesLabel(Number(message.totalBytes) || 0)}…`,
+            );
+          }
+          return;
+        case "transfer.complete":
+          if (current?.direction === "send") {
+            setSelected([]);
+            if (fileInputRef.current) fileInputRef.current.value = "";
+            endTransfer(
+              `Sent ${imagesLabel(current.images.length)} to ${current.peerLabel}. Every file was verified on arrival.`,
+            );
+          } else if (current) {
+            endTransfer(`Received ${imagesLabel(current.files.length)} from ${current.peerLabel}.`);
+          }
+          return;
+        case "transfer.cancelled":
+          if (current) {
+            endTransfer(CANCEL_REASONS[String(message.reason)] ?? CANCEL_REASONS.cancelled!);
+          }
+          return;
+        case "error":
+          setError(String(message.message ?? "Signaling error."));
+          // A refused request never gets a transfer.requested acknowledgement.
+          if (transfer?.direction === "send" && !transfer.requested) endTransfer("");
+          return;
       }
-    };
-    return peer;
-  }, [disposePeer, handleData, send, signalingHTTPOrigin]);
+    },
+    [answerOffer, endTransfer, failTransfer, flushIce, send, startOffer],
+  );
+
+  const handleSignalRef = useRef(handleSignal);
+  useEffect(() => {
+    handleSignalRef.current = handleSignal;
+  }, [handleSignal]);
 
   useEffect(() => {
-    if (!session.data?.user) return;
-
-    const configuredURL = process.env.NEXT_PUBLIC_SIGNALING_URL;
+    if (!userId) return;
+    const label = deviceLabel();
+    setSelfLabel(label);
     const url =
-      configuredURL ??
+      process.env.NEXT_PUBLIC_SIGNALING_URL ??
       `${location.protocol === "https:" ? "wss:" : "ws:"}//${location.host}/signal`;
-    const socket = new WebSocket(url);
-    socketRef.current = socket;
+    const visible = () => document.visibilityState === "visible";
+    let disposed = false;
+    let attempts = 0;
+    let retryTimer: number | undefined;
 
-    socket.onopen = () => {
-      socket.send(
-        JSON.stringify({
-          type: "hello",
-          role: "browser",
-          label: `${navigator.userAgent.includes("Safari") ? "Safari" : navigator.userAgent.includes("Firefox") ? "Firefox" : "Browser"} on ${navigator.platform || "device"}`,
-        }),
-      );
-      if (document.visibilityState !== "visible") {
-        socket.send(JSON.stringify({ type: "presence.set", available: false }));
-      }
-    };
-    socket.onmessage = (event) => {
-      const message = JSON.parse(String(event.data)) as Record<string, unknown>;
-      if (message.type === "hello") {
-        if (document.visibilityState !== "visible") {
-          send({ type: "presence.set", available: false });
+    const connect = () => {
+      window.clearTimeout(retryTimer);
+      const existing = socketRef.current;
+      if (disposed || (existing && existing.readyState <= WebSocket.OPEN)) return;
+
+      const socket = new WebSocket(url);
+      socketRef.current = socket;
+      socket.onopen = () => socket.send(JSON.stringify({ type: "hello", label }));
+      socket.onmessage = (event) => {
+        let message: Record<string, unknown>;
+        try {
+          message = JSON.parse(String(event.data)) as Record<string, unknown>;
+        } catch {
+          return;
         }
-      } else if (message.type === "presence.snapshot") {
-        setReceivers((message.receivers as Receiver[]) ?? []);
-      } else if (message.type === "transfer.request") {
-        const request: Incoming = {
-          transferId: String(message.transferId),
-          senderClientId: String(message.fromClientId),
-          files: message.files as OfferedImage[],
-        };
-        transferRef.current = request;
-        receivedCountRef.current = 0;
-        setIncoming(request);
-        setTransferStatus("Review the request before accepting.");
-      } else if (message.type === "transfer.accepted") {
-        setTransferStatus("Preparing secure connection…");
-      } else if (message.type === "rtc.offer") {
-        void (async () => {
-          const peer = peerRef.current ?? (await connectPeer());
-          await peer.setRemoteDescription(
-            new RTCSessionDescription(message.description as RTCSessionDescriptionInit),
-          );
-          for (const candidate of iceQueueRef.current) {
-            await peer.addIceCandidate(candidate);
+        if (message.type === "hello") {
+          attempts = 0;
+          if (!visible()) {
+            socket.send(JSON.stringify({ type: "presence.set", available: false }));
           }
-          iceQueueRef.current = [];
-          const answer = await peer.createAnswer();
-          await peer.setLocalDescription(answer);
-          send({
-            type: "rtc.answer",
-            transferId: message.transferId,
-            toClientId: message.fromClientId,
-            description: peer.localDescription,
-          });
-        })().catch((reason: unknown) => {
-          setError(reason instanceof Error ? reason.message : "Could not answer offer.");
-        });
-      } else if (message.type === "rtc.ice") {
-        const candidate = message.candidate as RTCIceCandidateInit;
-        if (peerRef.current?.remoteDescription) {
-          void peerRef.current.addIceCandidate(candidate);
-        } else {
-          iceQueueRef.current.push(candidate);
         }
-      } else if (message.type === "transfer.progress") {
-        setTransferStatus(
-          `Receiving ${bytesLabel(Number(message.bytesTransferred) || 0)} of ${bytesLabel(Number(message.totalBytes) || 0)}…`,
-        );
-      } else if (message.type === "transfer.complete") {
-        setIncoming(undefined);
-        transferRef.current = undefined;
-        disposePeer();
-        setTransferStatus("Transfer complete.");
-      } else if (message.type === "transfer.cancelled") {
-        setIncoming(undefined);
-        transferRef.current = undefined;
-        disposePeer();
-        setTransferStatus("Transfer cancelled.");
-      } else if (message.type === "error") {
-        setError(String(message.message ?? "Signaling error."));
-      }
+        handleSignalRef.current(message);
+      };
+      socket.onclose = () => {
+        if (socketRef.current !== socket) return;
+        socketRef.current = undefined;
+        handleSignalRef.current({ type: "socket.closed" });
+        if (disposed) return;
+        // Phones drop sockets when locked or backgrounded; come back on our own.
+        retryTimer = window.setTimeout(connect, Math.min(30_000, 1_000 * 2 ** attempts++));
+      };
     };
-    socket.onerror = () => setError("Signaling connection failed.");
-    socket.onclose = () => {
-      setReceivers([]);
-      setTransferStatus("Disconnected. Reopen this page to receive images.");
-    };
+    connect();
 
     const heartbeat = window.setInterval(() => {
-      if (socket.readyState === WebSocket.OPEN) {
-        socket.send(
-          JSON.stringify({
-            type:
-              document.visibilityState === "visible"
-                ? "presence.heartbeat"
-                : "presence.set",
-            ...(document.visibilityState === "visible"
-              ? {}
-              : { available: false }),
-          }),
-        );
-      }
+      const socket = socketRef.current;
+      if (socket?.readyState !== WebSocket.OPEN) return;
+      socket.send(
+        JSON.stringify(
+          visible()
+            ? { type: "presence.heartbeat" }
+            : { type: "presence.set", available: false },
+        ),
+      );
     }, 20_000);
-    const visibilityHandler = () => {
-      if (socket.readyState === WebSocket.OPEN) {
-        socket.send(
-          JSON.stringify({
-            type: "presence.set",
-            available: document.visibilityState === "visible",
-          }),
-        );
+    const onVisibilityChange = () => {
+      const socket = socketRef.current;
+      if (socket?.readyState === WebSocket.OPEN) {
+        socket.send(JSON.stringify({ type: "presence.set", available: visible() }));
+      } else if (visible()) {
+        attempts = 0;
+        connect();
       }
     };
-    document.addEventListener("visibilitychange", visibilityHandler);
+    document.addEventListener("visibilitychange", onVisibilityChange);
 
     return () => {
+      disposed = true;
+      window.clearTimeout(retryTimer);
       window.clearInterval(heartbeat);
-      document.removeEventListener("visibilitychange", visibilityHandler);
-      socket.close();
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      const socket = socketRef.current;
       socketRef.current = undefined;
+      socket?.close();
+      transferRef.current = undefined;
       disposePeer();
       imageUrlsRef.current.forEach(URL.revokeObjectURL);
       imageUrlsRef.current = [];
+      setImages([]);
+      setIncoming(undefined);
+      setActive(undefined);
+      setConnected(false);
+      setDevices([]);
     };
-  }, [connectPeer, disposePeer, send, session.data?.user]);
+  }, [disposePeer, userId]);
 
-  const sendMagicLink = async (event: React.FormEvent<HTMLFormElement>) => {
+  // ---- Actions -------------------------------------------------------------
+
+  const requestSignIn = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     setError("");
-    const result = await authClient.signIn.magicLink({
-      email,
-      callbackURL: "/",
-      metadata: { client: "web" },
-    });
-    if (result.error) {
-      setError(result.error.message ?? "Could not send sign-in link.");
+    setNotice("");
+    setSubmitting(true);
+    try {
+      if (codeMode) {
+        const result = await authClient.emailOtp.sendVerificationOtp({
+          email,
+          type: "sign-in",
+        });
+        if (result.error) {
+          setError(result.error.message ?? "Could not send a sign-in code.");
+          return;
+        }
+        setCode("");
+        setCodeSent(true);
+        setNotice(`We emailed a 6-digit code to ${email}. It expires in 5 minutes.`);
+      } else {
+        const result = await authClient.signIn.magicLink({ email, callbackURL: "/" });
+        if (result.error) {
+          setError(result.error.message ?? "Could not send a sign-in link.");
+          return;
+        }
+        setNotice("Check your email for a sign-in link. Open it in this browser.");
+      }
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const verifyCode = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    setError("");
+    setSubmitting(true);
+    try {
+      const result = await authClient.signIn.emailOtp({ email, otp: code.trim() });
+      if (result.error) {
+        setError(result.error.message ?? "That code didn't work. Check it and try again.");
+      }
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const chooseImages = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    const input = event.currentTarget;
+    const files = Array.from(input.files ?? []);
+    setError("");
+    setSelected([]);
+    if (files.length === 0) return;
+    const chosen: SelectedImage[] = [];
+    for (const file of files) {
+      const type = sniffImageType(new Uint8Array(await file.slice(0, 16).arrayBuffer()));
+      if (!type) {
+        setError(`${file.name} isn't a JPEG, PNG, GIF, WebP, or HEIC image.`);
+        input.value = "";
+        return;
+      }
+      chosen.push({ file, type, size: file.size });
+    }
+    const invalid = validateImageBatch(chosen.map(({ size, type }) => ({ size, type })));
+    if (invalid) {
+      setError(invalid);
+      input.value = "";
       return;
     }
-    setNotice("Check your email for a sign-in link.");
+    setSelected(chosen);
+  };
+
+  const sendTo = (device: Device) => {
+    if (transferRef.current || selected.length === 0) return;
+    const transferId = crypto.randomUUID();
+    transferRef.current = {
+      id: transferId,
+      direction: "send",
+      peerLabel: device.label,
+      images: selected,
+      requested: false,
+    };
+    setError("");
+    setActive({ direction: "send" });
+    setStatus(`Asking ${device.label}…`);
+    send({
+      type: "transfer.request",
+      transferId,
+      targetClientId: device.clientId,
+      files: selected.map(({ size, type }) => ({ size, type })),
+    });
   };
 
   const respond = (accept: boolean) => {
-    if (!incoming) return;
-    send({
-      type: accept ? "transfer.accept" : "transfer.reject",
-      transferId: incoming.transferId,
-    });
-    if (!accept) {
-      setIncoming(undefined);
-      transferRef.current = undefined;
-      setTransferStatus("Request declined.");
-    } else {
-      setTransferStatus("Connecting to iPhone…");
-    }
+    const transfer = transferRef.current;
+    if (transfer?.direction !== "receive") return;
+    send({ type: accept ? "transfer.accept" : "transfer.reject", transferId: transfer.id });
+    setIncoming(undefined);
+    if (accept) setStatus("Connecting…");
+    else endTransfer("Request declined.");
+  };
+
+  const cancel = () => {
+    const transfer = transferRef.current;
+    if (!transfer) return;
+    send({ type: "transfer.cancel", transferId: transfer.id });
+    endTransfer("Transfer cancelled.");
   };
 
   const download = (image: ReceivedImage, index: number) => {
-    if (!image.url) return;
-    const extension = image.type.split("/")[1]?.replace("heic", "heic") ?? "img";
+    const extension = image.type.split("/")[1] ?? "img";
     const anchor = document.createElement("a");
     anchor.href = image.url;
     anchor.download = `imageshare-${index + 1}.${extension}`;
     anchor.click();
   };
 
+  const clearImages = () => {
+    imageUrlsRef.current.forEach(URL.revokeObjectURL);
+    imageUrlsRef.current = [];
+    setImages([]);
+  };
+
+  // ---- Views ---------------------------------------------------------------
+
   if (session.isPending) {
     return <main className="shell">Checking session…</main>;
+  }
+
+  if (typeof window !== "undefined" && !window.isSecureContext) {
+    return (
+      <main className="shell">
+        <section className="card narrow">
+          <h1>ImageShare needs HTTPS</h1>
+          <p>
+            Open this page over https:// (or on localhost). Browsers only allow the
+            encryption and file checks ImageShare uses on secure pages.
+          </p>
+        </section>
+      </main>
+    );
   }
 
   if (!session.data?.user) {
@@ -440,87 +821,183 @@ export default function ImageShare() {
           <p className="eyebrow">Private, direct image sharing</p>
           <h1>ImageShare</h1>
           <p>
-            Sign in with an email link. Keep this page open to receive images
-            from your iPhone.
+            Sign in on each device you want to share between, such as your phone
+            and your computer. Images go straight from one to the other.
           </p>
-          <form onSubmit={sendMagicLink}>
-            <label>
-              Email address
-              <input
-                autoComplete="email"
-                required
-                type="email"
-                value={email}
-                onChange={(event) => setEmail(event.target.value)}
-              />
-            </label>
-            <button type="submit">Email me a sign-in link</button>
-          </form>
+          {codeMode && codeSent ? (
+            <form onSubmit={(event) => void verifyCode(event)}>
+              <label>
+                Sign-in code
+                <input
+                  autoComplete="one-time-code"
+                  inputMode="numeric"
+                  maxLength={6}
+                  pattern="[0-9]{6}"
+                  required
+                  value={code}
+                  onChange={(event) => setCode(event.target.value.replace(/\D/g, ""))}
+                />
+              </label>
+              <div className="actions">
+                <button disabled={submitting} type="submit">
+                  Sign in
+                </button>
+                <button
+                  className="secondary"
+                  onClick={() => {
+                    setCodeSent(false);
+                    setNotice("");
+                    setError("");
+                  }}
+                  type="button"
+                >
+                  Use a different email
+                </button>
+              </div>
+            </form>
+          ) : (
+            <form onSubmit={(event) => void requestSignIn(event)}>
+              <label>
+                Email address
+                <input
+                  autoComplete="email"
+                  required
+                  type="email"
+                  value={email}
+                  onChange={(event) => setEmail(event.target.value)}
+                />
+              </label>
+              <button disabled={submitting} type="submit">
+                {codeMode ? "Email me a sign-in code" : "Email me a sign-in link"}
+              </button>
+            </form>
+          )}
           <p className="status muted">{notice}</p>
-          {error && <p className="error">{error}</p>}
+          {error && (
+            <p className="error" role="alert">
+              {error}
+            </p>
+          )}
+          {!standalone && (
+            <button
+              className="link"
+              onClick={() => {
+                setPreferCode(!preferCode);
+                setCodeSent(false);
+                setNotice("");
+                setError("");
+              }}
+              type="button"
+            >
+              {preferCode ? "Sign in with an email link instead" : "Sign in with a code instead"}
+            </button>
+          )}
         </section>
       </main>
     );
   }
 
-  const totalOffered =
-    incoming?.files.reduce((sum, file) => sum + file.size, 0) ?? 0;
+  const busy = Boolean(active);
+  const selectedBytes = selected.reduce((sum, image) => sum + image.size, 0);
+  const incomingBytes = incoming?.files.reduce((sum, file) => sum + file.size, 0) ?? 0;
 
   return (
     <main className="shell">
       <section className="card">
         <div className="toolbar">
           <div>
-            <p className="eyebrow">Receiving session</p>
-            <h1>ImageShare</h1>
-            <p className="muted">{session.data.user.email}</p>
+            <p className="eyebrow">ImageShare</p>
+            <p className="muted small">
+              {session.data.user.email}
+              <br />
+              {selfLabel}
+              {connected ? "" : " · Connecting…"}
+            </p>
           </div>
-          <button onClick={() => void authClient.signOut()} type="button">
+          <button className="secondary" onClick={() => void authClient.signOut()} type="button">
             Sign out
           </button>
         </div>
 
         <p className="status" aria-live="polite">
-          {transferStatus || "This browser tab is ready to receive."}
+          {status}
         </p>
-        {error && <p className="error">{error}</p>}
-        <h2>Connected iPhones</h2>
-        {receivers.length === 0 ? (
-          <p className="muted">
-            Open ImageShare on your iPhone and keep it in the foreground.
+        {error && (
+          <p className="error" role="alert">
+            {error}
           </p>
-        ) : (
-          receivers.map((receiver) => (
-            <div className="receiver" key={receiver.clientId}>
-              <span>{receiver.label}</span>
-              <span className="muted">
-                {receiver.available ? "Ready" : "Sending"}
-              </span>
-            </div>
-          ))
         )}
 
         {incoming && (
-          <section className="incoming" aria-live="polite">
-            <div>
-              <h2>Incoming images</h2>
-              <p>
-                {incoming.files.length} image(s), {bytesLabel(totalOffered)}{" "}
-                total. The sender will not send bytes until you accept.
-              </p>
-              {incoming.files.map((file, index) => (
-                <p className="muted" key={`${file.type}-${index}`}>
-                  Image {index + 1}: {file.type}, {bytesLabel(file.size)}
-                </p>
-              ))}
+          <section className="incoming" aria-live="assertive">
+            <h2>Incoming images</h2>
+            <p>
+              {incoming.fromLabel} wants to send {imagesLabel(incoming.files.length)},{" "}
+              {bytesLabel(incomingBytes)} in total. Nothing is sent until you accept.
+            </p>
+            <div className="actions">
+              <button onClick={() => respond(true)} type="button">
+                Accept
+              </button>
+              <button className="secondary" onClick={() => respond(false)} type="button">
+                Decline
+              </button>
             </div>
-            <button onClick={() => respond(true)} type="button">
-              Accept
-            </button>
-            <button onClick={() => respond(false)} type="button">
-              Decline
-            </button>
           </section>
+        )}
+        {active && !incoming && (
+          <button className="secondary" onClick={cancel} type="button">
+            Cancel transfer
+          </button>
+        )}
+
+        <h2>Send images</h2>
+        <label className="picker">
+          <span>
+            Choose up to {MAX_BATCH_FILES} images: JPEG, PNG, GIF, WebP, or HEIC, up to{" "}
+            {bytesLabel(MAX_IMAGE_BYTES)} each.
+          </span>
+          <input
+            accept="image/*"
+            disabled={busy}
+            multiple
+            onChange={(event) => void chooseImages(event)}
+            ref={fileInputRef}
+            type="file"
+          />
+        </label>
+        {selected.length > 0 && (
+          <p className="muted">
+            {imagesLabel(selected.length)} selected, {bytesLabel(selectedBytes)}. Choose a
+            device to send to.
+          </p>
+        )}
+
+        <h3>Your other devices</h3>
+        {devices.length === 0 ? (
+          <p className="muted">
+            {connected
+              ? "None yet. Open ImageShare on another device or browser and sign in with the same email."
+              : "Connecting…"}
+          </p>
+        ) : (
+          devices.map((device) => (
+            <div className="device" key={device.clientId}>
+              <div>
+                <p>{device.label}</p>
+                <p className="muted small">{DEVICE_STATUS_TEXT[device.status]}</p>
+              </div>
+              <button
+                disabled={
+                  !connected || busy || selected.length === 0 || device.status !== "ready"
+                }
+                onClick={() => sendTo(device)}
+                type="button"
+              >
+                Send
+              </button>
+            </div>
+          ))
         )}
 
         {images.length > 0 && (
@@ -528,40 +1005,32 @@ export default function ImageShare() {
             <h2>Received images</h2>
             <div className="image-grid">
               {images.map((image, index) => (
-                <div className="received" key={`${image.url}-${index}`}>
-                  {image.previewable && image.url ? (
-                    // This is a local in-memory Blob URL, never a remote image URL.
+                <div className="received" key={image.url}>
+                  {image.previewable ? (
+                    // A local in-memory Blob URL, never a remote image.
                     // eslint-disable-next-line @next/next/no-img-element
                     <img alt={`Received image ${index + 1}`} src={image.url} />
                   ) : (
-                    <p className="muted">
-                      Preview unavailable for {image.type}.
-                    </p>
+                    <p className="muted">Preview unavailable for {image.type}.</p>
                   )}
-                  <p>{bytesLabel(image.size)}</p>
+                  <p className="small">{bytesLabel(image.size)}</p>
                   <button onClick={() => download(image, index)} type="button">
                     Download
                   </button>
                 </div>
               ))}
             </div>
-            <button
-              onClick={() => {
-                imageUrlsRef.current.forEach(URL.revokeObjectURL);
-                imageUrlsRef.current = [];
-                setImages([]);
-              }}
-              type="button"
-            >
+            <button className="secondary" onClick={clearImages} type="button">
               Clear received images
             </button>
           </>
         )}
 
-        <p className="muted">
-          Images travel directly over an encrypted WebRTC connection where
-          possible. A TURN server may temporarily relay encrypted traffic; no
-          image file is uploaded to or stored by the application server.
+        <p className="muted small footnote">
+          Images go directly between your devices over an encrypted WebRTC connection.
+          If a direct connection isn&apos;t possible, a relay forwards the encrypted
+          traffic. Images are never uploaded to or stored on the server, and received
+          images are kept only in this page until you close it.
         </p>
       </section>
     </main>

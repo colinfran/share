@@ -1,5 +1,10 @@
-{$APP_DOMAIN} {
-	@signal path /signal /api/realtime-ticket /api/ice-config
-	reverse_proxy @signal signaling:3001
-	reverse_proxy web:3000
+# ImageShare site block for the host's Caddy (/etc/caddy/Caddyfile).
+# Install:  sudo tee -a /etc/caddy/Caddyfile < ops/Caddyfile && sudo systemctl reload caddy
+# Signaling (the /signal WebSocket and the ICE endpoint) goes to the
+# signaling container; everything else goes to Next.js. Both are published on
+# loopback by ops/compose.yml. No access log: see "Privacy and operations" in ops/README.md.
+imageshare.colinfran.com {
+	@signal path /signal /api/ice-config
+	reverse_proxy @signal 127.0.0.1:3021
+	reverse_proxy 127.0.0.1:3020
 }

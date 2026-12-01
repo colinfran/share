@@ -1,18 +1,39 @@
 # ImageShare
 
-ImageShare sends images from a foreground iPhone app to a signed-in browser
-session. The peers negotiate a WebRTC data channel; the web app and signaling
-service never receive image bytes. If a direct peer connection is unavailable,
-coturn temporarily relays encrypted WebRTC traffic.
+ImageShare sends images between your own devices: your phone and your
+computer, for example. Sign in on both, choose images on one, and accept them
+on the other. The two browsers negotiate a WebRTC data channel, so the web app
+and signaling service never receive image bytes. If a direct peer connection is
+unavailable, coturn relays the encrypted WebRTC traffic.
+
+It is a website that can also be installed: on a phone, use **Add to Home
+Screen** (Safari's Share menu on iPhone, or the browser menu on Android).
+
+## How it works
+
+- **Signing in.** In a browser tab, sign in with an emailed link. In the
+  installed home-screen app, sign in with an emailed 6-digit code instead: on
+  iPhone a link opens in Safari, which does not share the app's sign-in. A tab
+  can also choose "Sign in with a code instead". Only addresses in
+  `AUTH_ALLOWED_EMAILS` receive links or codes.
+- **Devices.** Every signed-in tab or installed app is a device. Each one lists
+  your other devices and can both send and receive.
+- **Sending.** Choose up to 10 images, then pick a device. A device can only
+  receive while ImageShare is open in the foreground there, because someone has
+  to accept the transfer. Keep the sending page open until it finishes.
+- **Receiving.** Accept or decline the request. The receiver checks each image's
+  format and SHA-256 hash before showing it, and keeps it only in page memory
+  until it is downloaded or the page is closed.
 
 ## Repository
 
-- `apps/web`: Next.js web app, Better Auth routes, and browser receiver.
+- `apps/web`: Next.js web app (sender and receiver), Better Auth routes, and
+  the web app manifest and icons.
 - `apps/signaling`: authenticated WebSocket signaling and ephemeral presence.
-- `packages/auth`: shared Better Auth and MongoDB setup.
-- `packages/protocol`: transfer limits and shared protocol types.
-- `ios`: SwiftUI app generated with XcodeGen; Swift packages are pinned in
-  `Package.resolved`.
+- `packages/auth`: shared Better Auth (email link and email code) and MongoDB
+  setup.
+- `packages/protocol`: transfer limits, image type detection, and shared
+  protocol types.
 - `ops`: home-server Docker Compose and reverse-proxy configuration.
 
 ## Local development
@@ -27,10 +48,15 @@ npm ci
 npm run dev
 ```
 
-The web app runs on port 3000 and the signaling service on port 3001. Local
-development connects directly to the signaling service; the production reverse
-proxy routes the web origin's `/signal` and signaling API paths. For a physical
-iPhone, use a reachable HTTPS URL; the simulator's `localhost` is not the phone.
+The web app runs on `PORT` (default 3000) and the signaling service on port
+3001. Local development connects directly to the signaling service; the
+production reverse proxy routes the web origin's `/signal` and `/api/ice-config`
+paths.
+
+To try a transfer locally, open the app in two browser windows side by side
+(not two tabs in one window: a background tab cannot receive). Phones need
+HTTPS, because browsers only allow WebRTC encryption checks and installation on
+secure pages. Use the deployed site for phone testing.
 
 ## Transfer limits
 
@@ -48,16 +74,3 @@ encrypted WebRTC packets.
 See `ops/README.md` for the Docker Compose setup, DNS/TLS, router port
 forwarding, MongoDB persistence, and the CGNAT limitation. Keep MongoDB private
 to the Docker network. Never commit `.env.local` or production secrets.
-
-## iOS
-
-On macOS with Xcode and XcodeGen:
-
-```bash
-cd ios
-xcodegen generate
-open ImageShare.xcodeproj
-```
-
-Set `IMAGESHARE_API_BASE_URL` in the Xcode scheme to the HTTPS app origin and
-configure the Associated Domains entitlement for the Universal Link domain.

@@ -9,7 +9,3 @@ coverage
 .env
 .env.*
 !.env.example
-ios/DerivedData
-ios/*.xcodeproj
-ios/*.xcworkspace
-*.xcuserstate

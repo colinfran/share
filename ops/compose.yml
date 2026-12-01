@@ -1,3 +1,7 @@
+name: imageshare
+
+# HTTPS is handled by the host's Caddy (/etc/caddy/Caddyfile, see ops/Caddyfile),
+# so web and signaling are published on loopback only.
 services:
   mongo:
     image: mongo:8
@@ -30,8 +34,8 @@ services:
       mongo:
         condition: service_healthy
     restart: unless-stopped
-    expose:
-      - "3000"
+    ports:
+      - "127.0.0.1:3020:3000"
 
   signaling:
     build:
@@ -47,24 +51,8 @@ services:
       mongo:
         condition: service_healthy
     restart: unless-stopped
-    expose:
-      - "3001"
-
-  caddy:
-    image: caddy:2
-    env_file: ../.env.production
-    depends_on:
-      - web
-      - signaling
-    restart: unless-stopped
     ports:
-      - "80:80"
-      - "443:443"
-      - "443:443/udp"
-    volumes:
-      - ./Caddyfile:/etc/caddy/Caddyfile:ro
-      - caddy_data:/data
-      - caddy_config:/config
+      - "127.0.0.1:3021:3001"
 
   coturn:
     image: coturn/coturn:4.6
@@ -87,5 +75,3 @@ services:
 
 volumes:
   mongo_data:
-  caddy_data:
-  caddy_config:
