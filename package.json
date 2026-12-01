@@ -1,0 +1,27 @@
+{
+  "name": "imageshare",
+  "private": true,
+  "workspaces": [
+    "apps/web",
+    "apps/signaling",
+    "packages/auth",
+    "packages/protocol"
+  ],
+  "scripts": {
+    "dev": "dotenv -e .env.local -- concurrently -k -n web,signal -c cyan,magenta \"npm:dev:web\" \"npm:dev:signal\"",
+    "dev:web": "dotenv -e .env.local -- npm run dev -w @imageshare/web",
+    "dev:signal": "dotenv -e .env.local -- npm run dev -w @imageshare/signaling",
+    "build": "npm run typecheck && npm test && npm run build -w @imageshare/web",
+    "typecheck": "tsc --noEmit -p apps/signaling/tsconfig.json && tsc --noEmit -p packages/protocol/tsconfig.json && tsc --noEmit -p packages/auth/tsconfig.json && tsc --noEmit -p apps/web/tsconfig.json",
+    "test": "tsx --test packages/protocol/src/index.test.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "concurrently": "^9.1.2",
+    "dotenv-cli": "^8.0.0",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.3"
+  }
+}

@@ -1,0 +1,5 @@
+{$APP_DOMAIN} {
+	@signal path /signal /api/realtime-ticket /api/ice-config
+	reverse_proxy @signal signaling:3001
+	reverse_proxy web:3000
+}
