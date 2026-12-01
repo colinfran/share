@@ -30,7 +30,8 @@ async function deliverSignInEmail(email: Email) {
     throw new Error("This email address is not allowed to sign in.");
   }
 
-  const response = await fetch(new URL("/v1/emails", emailBaseUrl), {
+  // Franceschini Email (useSend) serves its public API under /api.
+  const response = await fetch(new URL("/api/v1/emails", emailBaseUrl), {
     method: "POST",
     headers: {
       Authorization: `Bearer ${emailApiKey}`,
