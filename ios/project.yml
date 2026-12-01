@@ -1,0 +1,33 @@
+name: ImageShare
+options:
+  bundleIdPrefix: com.franceschini.imageshare
+  deploymentTarget:
+    iOS: "17.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    MARKETING_VERSION: "0.1"
+    CURRENT_PROJECT_VERSION: "1"
+    TARGETED_DEVICE_FAMILY: "1"
+targets:
+  ImageShare:
+    type: application
+    platform: iOS
+    sources:
+      - path: ImageShare
+    dependencies:
+      - package: WebRTC
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.franceschini.imageshare.app
+        CODE_SIGN_ENTITLEMENTS: ImageShare/ImageShare.entitlements
+        INFOPLIST_KEY_CFBundleDisplayName: ImageShare
+        INFOPLIST_KEY_IMAGESHARE_API_BASE_URL: https://share.franceschini.email
+        INFOPLIST_KEY_NSPhotoLibraryUsageDescription: Select images to send to your browser.
+        INFOPLIST_KEY_UIUserInterfaceStyle: Automatic
+        GENERATE_INFOPLIST_FILE: YES
+packages:
+  WebRTC:
+    url: https://github.com/stasel/WebRTC.git
+    from: "158.0.0"

@@ -1,0 +1,91 @@
+services:
+  mongo:
+    image: mongo:8
+    command: ["mongod", "--replSet", "rs0", "--bind_ip_all"]
+    restart: unless-stopped
+    volumes:
+      - mongo_data:/data/db
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          mongosh --quiet --eval
+          'try { rs.status().ok } catch (e) {
+            rs.initiate({_id:"rs0",members:[{_id:0,host:"mongo:27017"}]}).ok
+          }' | grep -q 1
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  web:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    command: ["npm", "run", "start", "-w", "@imageshare/web"]
+    env_file: ../.env.production
+    environment:
+      MONGODB_URI: mongodb://mongo:27017/?replicaSet=rs0
+      MONGODB_DB: imageshare
+    depends_on:
+      mongo:
+        condition: service_healthy
+    restart: unless-stopped
+    expose:
+      - "3000"
+
+  signaling:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    command: ["npm", "run", "start", "-w", "@imageshare/signaling"]
+    env_file: ../.env.production
+    environment:
+      MONGODB_URI: mongodb://mongo:27017/?replicaSet=rs0
+      MONGODB_DB: imageshare
+      SIGNALING_PORT: 3001
+    depends_on:
+      mongo:
+        condition: service_healthy
+    restart: unless-stopped
+    expose:
+      - "3001"
+
+  caddy:
+    image: caddy:2
+    env_file: ../.env.production
+    depends_on:
+      - web
+      - signaling
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+  coturn:
+    image: coturn/coturn:4.6
+    network_mode: host
+    env_file: ../.env.production
+    command:
+      - -n
+      - --listening-port=${TURN_PORT:-3478}
+      - --min-port=${TURN_MIN_PORT:-49160}
+      - --max-port=${TURN_MAX_PORT:-49200}
+      - --realm=${TURN_REALM}
+      - --use-auth-secret
+      - --static-auth-secret=${TURN_SECRET}
+      - --external-ip=${TURN_EXTERNAL_IP}/${TURN_PRIVATE_IP}
+      - --fingerprint
+      - --no-cli
+      - --no-tls
+      - --no-dtls
+    restart: unless-stopped
+
+volumes:
+  mongo_data:
+  caddy_data:
+  caddy_config:
