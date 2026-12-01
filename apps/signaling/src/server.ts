@@ -479,6 +479,10 @@ const server = createServer(async (request, response) => {
     }
 
     const iceServers: RTCIceServer[] = [];
+    if (turnHost) iceServers.push({ urls: `stun:${turnHost}:${turnPort}` });
+    // A public STUN server too, so devices can still find a direct route when
+    // the home relay is unreachable (for example, ports not forwarded yet).
+    iceServers.push({ urls: "stun:stun.l.google.com:19302" });
     if (turnHost && turnSecret) {
       const username = `${Math.floor(Date.now() / 1000) + 3600}:${session.userId}`;
       const credential = createHmac("sha1", turnSecret)
@@ -498,11 +502,6 @@ const server = createServer(async (request, response) => {
           credential,
         },
       );
-    }
-    if (turnHost) {
-      iceServers.unshift({ urls: `stun:${turnHost}:${turnPort}` });
-    } else {
-      iceServers.unshift({ urls: "stun:stun.l.google.com:19302" });
     }
     json(response, 200, iceServers);
     return;

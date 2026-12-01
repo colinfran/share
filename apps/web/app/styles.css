@@ -49,6 +49,7 @@ button:disabled {
   border: 1px solid #dfe7e0;
   border-radius: 20px;
   box-shadow: 0 16px 48px #183d2810;
+  overflow-wrap: anywhere;
   padding: 28px;
 }
 
@@ -79,11 +80,20 @@ label {
   margin: 22px 0 14px;
 }
 
+/* Grid and flex children default to their content's width; let them shrink. */
+label > *,
+.toolbar > *,
+.device > div {
+  min-width: 0;
+}
+
 input:not([type="file"]) {
   border: 1px solid #cbd6cc;
   border-radius: 10px;
   font-size: 1rem;
+  min-width: 0;
   padding: 12px;
+  width: 100%;
 }
 
 input[autocomplete="one-time-code"] {
@@ -117,6 +127,10 @@ input[autocomplete="one-time-code"] {
   margin: 0;
 }
 
+.device button {
+  flex-shrink: 0;
+}
+
 .incoming {
   background: #eef6f0;
   border: 1px solid #b9d8c4;
@@ -131,6 +145,7 @@ input[autocomplete="one-time-code"] {
 
 .picker input {
   max-width: 100%;
+  width: 100%;
 }
 
 h2 {
@@ -166,20 +181,33 @@ button.link {
 }
 
 .image-grid {
-  align-items: flex-start;
-  margin-top: 20px;
+  display: grid;
+  gap: 16px;
+  grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
+  margin: 16px 0 20px;
 }
 
 .received {
-  max-width: 180px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.received p {
+  margin: 0;
 }
 
 .received img {
+  background: #f2f5f1;
   border-radius: 10px;
   display: block;
-  max-height: 180px;
-  max-width: 180px;
+  height: 160px;
   object-fit: contain;
+  width: 100%;
+}
+
+.received button {
+  width: 100%;
 }
 
 .muted {

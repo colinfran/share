@@ -55,11 +55,21 @@ const CANCEL_REASONS: Record<string, string> = {
   cancelled: "The transfer was cancelled.",
 };
 
+/** How long two devices get to find a route to each other before giving up. */
+const CONNECT_TIMEOUT_MS = 25_000;
+const CONNECT_FAILED =
+  "Couldn't connect to the other device. Devices on the same Wi-Fi usually connect directly; across networks (like a phone on cellular) the relay server has to be reachable from the internet.";
+
 /** Thrown to unwind a send or receive after the transfer ended; never shown. */
 class TransferEnded extends Error {}
 
 function bytesLabel(bytes: number) {
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+  if (bytes === 0) return "0\u00a0KiB";
+  if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))}\u00a0KiB`;
+  const mebibytes = bytes / (1024 * 1024);
+  const shown =
+    mebibytes >= 10 || Number.isInteger(mebibytes) ? Math.round(mebibytes) : mebibytes.toFixed(1);
+  return `${shown}\u00a0MiB`;
 }
 
 function imagesLabel(count: number) {
@@ -241,12 +251,17 @@ export default function ImageShare() {
           send({ type: "rtc.ice", transferId, candidate: event.candidate.toJSON() });
         }
       };
+      const connected = () =>
+        peer.connectionState === "connected" ||
+        peer.iceConnectionState === "connected" ||
+        peer.iceConnectionState === "completed";
+      // Some browsers sit in "checking" for a long time instead of failing.
+      window.setTimeout(() => {
+        if (!connected()) failTransfer(transferId, new Error(CONNECT_FAILED));
+      }, CONNECT_TIMEOUT_MS);
       peer.onconnectionstatechange = () => {
         if (peer.connectionState === "failed") {
-          failTransfer(
-            transferId,
-            new Error("Could not connect to the other device. Check that both are online."),
-          );
+          failTransfer(transferId, new Error(CONNECT_FAILED));
         }
       };
       return peer;
