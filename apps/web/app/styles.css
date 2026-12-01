@@ -79,16 +79,23 @@ label {
   margin: 22px 0 14px;
 }
 
-input[type="email"] {
+input:not([type="file"]) {
   border: 1px solid #cbd6cc;
   border-radius: 10px;
+  font-size: 1rem;
   padding: 12px;
 }
 
+input[autocomplete="one-time-code"] {
+  font-size: 1.5rem;
+  letter-spacing: 0.3em;
+  text-align: center;
+}
+
 .toolbar,
-.receiver,
+.device,
 .image-grid,
-.incoming {
+.actions {
   align-items: center;
   display: flex;
   flex-wrap: wrap;
@@ -99,10 +106,63 @@ input[type="email"] {
   justify-content: space-between;
 }
 
-.receiver {
+.device {
   border-top: 1px solid #e8eee8;
+  flex-wrap: nowrap;
   justify-content: space-between;
   padding: 14px 0;
+}
+
+.device p {
+  margin: 0;
+}
+
+.incoming {
+  background: #eef6f0;
+  border: 1px solid #b9d8c4;
+  border-radius: 14px;
+  margin: 18px 0;
+  padding: 4px 18px 18px;
+}
+
+.picker {
+  margin-top: 8px;
+}
+
+.picker input {
+  max-width: 100%;
+}
+
+h2 {
+  font-size: 1.15rem;
+  margin: 28px 0 8px;
+}
+
+h3 {
+  font-size: 1rem;
+  margin: 22px 0 4px;
+}
+
+button.secondary {
+  background: #e3ece5;
+  color: #17231d;
+}
+
+button.link {
+  background: none;
+  color: #176f50;
+  padding: 0;
+  text-decoration: underline;
+}
+
+.small {
+  font-size: 0.875rem;
+}
+
+.footnote {
+  border-top: 1px solid #e8eee8;
+  margin-top: 28px;
+  padding-top: 16px;
 }
 
 .image-grid {
@@ -128,6 +188,21 @@ input[type="email"] {
 
 .status {
   min-height: 1.5em;
+}
+
+@media (max-width: 520px) {
+  .shell {
+    padding: 16px 12px;
+  }
+
+  .card {
+    border-radius: 16px;
+    padding: 20px;
+  }
+
+  .narrow {
+    margin: 4vh auto;
+  }
 }
 
 .error {

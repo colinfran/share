@@ -6,7 +6,4 @@ node_modules/
 dist/
 coverage/
 *.tsbuildinfo
-*.xcuserstate
-DerivedData/
-ImageShare.xcodeproj/
 .DS_Store

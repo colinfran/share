@@ -4,8 +4,31 @@ import {
   MAX_BATCH_BYTES,
   MAX_IMAGE_BYTES,
   MAX_BATCH_FILES,
+  sniffImageType,
   validateImageBatch,
 } from "./index.ts";
+
+const bytes = (...parts: (string | number[])[]) =>
+  new Uint8Array(
+    parts.flatMap((part) =>
+      typeof part === "string" ? [...part].map((c) => c.charCodeAt(0)) : part,
+    ),
+  );
+
+test("identifies supported images from their leading bytes", () => {
+  assert.equal(sniffImageType(bytes([0xff, 0xd8, 0xff, 0xe0])), "image/jpeg");
+  assert.equal(sniffImageType(bytes("\x89PNG\r\n\x1a\n")), "image/png");
+  assert.equal(sniffImageType(bytes("GIF89a")), "image/gif");
+  assert.equal(sniffImageType(bytes("RIFF", [0, 0, 0, 0], "WEBP")), "image/webp");
+  assert.equal(sniffImageType(bytes([0, 0, 0, 24], "ftypheic")), "image/heic");
+  assert.equal(sniffImageType(bytes([0, 0, 0, 24], "ftypmif1")), "image/heif");
+});
+
+test("rejects bytes that are not a supported image", () => {
+  assert.equal(sniffImageType(bytes("<svg xmlns=")), undefined);
+  assert.equal(sniffImageType(bytes([0, 0, 0, 24], "ftypisom")), undefined);
+  assert.equal(sniffImageType(new Uint8Array()), undefined);
+});
 
 test("accepts an image at the per-image limit", () => {
   assert.equal(

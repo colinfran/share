@@ -8,8 +8,8 @@ coturn through a standard HTTP-only tunnel.
 ## Required network setup
 
 1. Give the server a reserved LAN address.
-2. Create public DNS records for `share.franceschini.email` and
-   `turn.franceschini.email`, both pointing to the home's public IP. Configure
+2. Create public DNS records for `imageshare.colinfran.com` and
+   `turn.colinfran.com`, both pointing to the home's public IP. Configure
    dynamic DNS if that IP changes.
 3. Forward TCP ports 80 and 443 to the host for Caddy/HTTPS.
 4. Forward UDP and TCP 3478 and UDP 49160-49200 to the host for coturn.
@@ -30,15 +30,15 @@ from the example, then set the values for your host:
 cp .env.example .env.production
 ```
 
-- `APP_ORIGIN=https://share.franceschini.email`
-- `APP_DOMAIN=share.franceschini.email`
+- `APP_ORIGIN=https://imageshare.colinfran.com`
+- `APP_DOMAIN=imageshare.colinfran.com`
 - `MONGODB_URI=mongodb://mongo:27017/?replicaSet=rs0`
 - `USESEND_BASE_URL=https://franceschini.email`
 - `USESEND_API_KEY` and a verified `AUTH_EMAIL_FROM`
 - `AUTH_ALLOWED_EMAILS` as a comma-separated allowlist (start with your own
   email address)
 - a unique `BETTER_AUTH_SECRET` and `TURN_SECRET`
-- `TURN_REALM=franceschini.email`, `TURN_HOST=turn.franceschini.email`,
+- `TURN_REALM=colinfran.com`, `TURN_HOST=turn.colinfran.com`,
   `TURN_EXTERNAL_IP`, and `TURN_PRIVATE_IP`
 - `TURN_TLS_ENABLED=false` for the initial TURN/UDP and TURN/TCP setup
 
@@ -53,9 +53,19 @@ docker info
 docker compose --env-file .env.production -f ops/compose.yml up -d --build
 ```
 
-Caddy provisions HTTPS for the app domain and proxies WSS upgrades to the
-signaling process. MongoDB has a persistent Docker volume and is not published
-to the host. Back up `mongo_data` using a MongoDB-aware backup procedure and
+HTTPS comes from the host's own Caddy (the systemd service that also serves the
+other sites on this machine), not from a container. Compose publishes the web
+app on `127.0.0.1:3020` and signaling on `127.0.0.1:3021`; add the site block
+in `ops/Caddyfile` to the host Caddy once:
+
+```bash
+sudo tee -a /etc/caddy/Caddyfile < ops/Caddyfile
+sudo systemctl reload caddy
+```
+
+Caddy then provisions the certificate for the app domain and proxies the
+`/signal` WebSocket and signaling API paths to the signaling container. MongoDB
+has a persistent Docker volume and is not published to the host. Back up `mongo_data` using a MongoDB-aware backup procedure and
 store backups outside this computer.
 
 The included coturn service enables UDP/TCP TURN on port 3478 and a constrained
@@ -67,8 +77,9 @@ it does not conflict with Caddy.
 
 ## Privacy and operations
 
-Keep the signaling service, Next.js service, and MongoDB on the private Docker
-network. Do not expose port 27017. Configure router and host firewalls to allow
+Keep MongoDB on the private Docker network and the signaling and Next.js
+services bound to loopback, reachable only through Caddy. Do not expose port
+27017. Configure router and host firewalls to allow
 only the web and TURN ports above. Do not enable HTTP request-body logging,
 WebSocket frame logging, packet capture, or TURN verbose payload diagnostics.
 There is no image upload endpoint; only peer-to-peer WebRTC packets reach coturn.
