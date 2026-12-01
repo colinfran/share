@@ -67,8 +67,24 @@ services:
       - --use-auth-secret
       - --static-auth-secret=${TURN_SECRET}
       - --external-ip=${TURN_EXTERNAL_IP}/${TURN_PRIVATE_IP}
+      # Relay only from the LAN address (advertised as the public one). TURN over
+      # TLS arrives through Caddy on loopback, and loopback relays are refused.
+      - --relay-ip=${TURN_PRIVATE_IP}
+      # Never relay into private networks: a TURN credential must not reach the
+      # router or other machines on the home LAN. Relay-to-relay traffic uses the
+      # public address above, so it is unaffected.
+      - --no-multicast-peers
+      - --denied-peer-ip=0.0.0.0-0.255.255.255
+      - --denied-peer-ip=10.0.0.0-10.255.255.255
+      - --denied-peer-ip=100.64.0.0-100.127.255.255
+      - --denied-peer-ip=169.254.0.0-169.254.255.255
+      - --denied-peer-ip=172.16.0.0-172.31.255.255
+      - --denied-peer-ip=192.168.0.0-192.168.255.255
+      - --denied-peer-ip=fc00::-fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff
+      - --denied-peer-ip=fe80::-febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff
       - --fingerprint
       - --no-cli
+      # TLS is terminated by the host's Caddy on port 443 (see ops/README.md).
       - --no-tls
       - --no-dtls
     restart: unless-stopped
