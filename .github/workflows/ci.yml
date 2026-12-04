@@ -1,0 +1,68 @@
+# Type-check, test and build on every push and pull request; on main, then show the home server's deploy.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # One job per task, side by side: each shows (and fails) on its own in Actions.
+  check:
+    name: ${{ matrix.task }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false # a test failure doesn't cancel the build: every task reports
+      matrix:
+        include:
+          - task: typecheck
+            run: npm run typecheck
+          - task: test
+            run: npm test
+          - task: build
+            run: npm run build -w @share/web
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22 # the Dockerfile's node:22-bookworm-slim
+          cache: npm
+      - run: npm ci
+      - run: ${{ matrix.run }}
+        env:
+          NEXT_TELEMETRY_DISABLED: 1
+
+  # Shows the deploy in Actions. The home server deploys this commit by itself once the jobs above
+  # pass: it polls GitHub, and nothing here reaches it. It reports on the commit as the status
+  # "autodeploy", and this job waits for that report and passes or fails with it.
+  # The server's log has the full build output: journalctl --user -u autodeploy.
+  # No `environment:` here: GitHub offers environments in private repos only on paid plans.
+  deploy:
+    needs: [check]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      statuses: read
+    steps:
+      - name: Wait for the home server's deploy
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "The home server deploys ${GITHUB_SHA::7} once the jobs above pass. Waiting for its report..."
+          last=""
+          while :; do
+            s=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/statuses" \
+                  --jq 'map(select(.context == "autodeploy")) | first | select(.) | "\(.state)|\(.description)"' 2>/dev/null || true)
+            if [ -n "$s" ] && [ "$s" != "$last" ]; then echo "$(date -u +%T) ${s#*|}"; last=$s; fi
+            case "${s%%|*}" in
+              success) echo "Deployed ${GITHUB_SHA::7}: ${s#*|}" >> "$GITHUB_STEP_SUMMARY"; exit 0 ;;
+              failure|error) echo "::error::Deploy of ${GITHUB_SHA::7} failed: ${s#*|}"; exit 1 ;;
+            esac
+            sleep 10
+          done
