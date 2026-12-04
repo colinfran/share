@@ -6,7 +6,7 @@ export default function manifest(): MetadataRoute.Manifest {
     id: "/",
     name: "Share",
     short_name: "Share",
-    description: "Send images directly between your own devices.",
+    description: "Send files and text directly between your own devices.",
     start_url: "/",
     scope: "/",
     display: "standalone",

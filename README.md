@@ -1,10 +1,11 @@
 # Share
 
-Share sends images between your own devices: your phone and your
-computer, for example. Sign in on both, choose images on one, and accept them
-on the other. The two browsers negotiate a WebRTC data channel, so the web app
-and signaling service never receive image bytes. If a direct peer connection is
-unavailable, coturn relays the encrypted WebRTC traffic.
+Share sends files and text between your own devices: your phone and your
+computer, for example. Sign in on both, choose files (or type or paste text) on
+one, and send them to the other. The two browsers negotiate a WebRTC data
+channel, so the web app and signaling service never receive what you send. If a
+direct peer connection is unavailable, coturn relays the encrypted WebRTC
+traffic.
 
 It is a website that can also be installed: on a phone, use **Add to Home
 Screen** (Safari's Share menu on iPhone, or the browser menu on Android).
@@ -18,22 +19,30 @@ Screen** (Safari's Share menu on iPhone, or the browser menu on Android).
   `AUTH_ALLOWED_EMAILS` receive links or codes.
 - **Devices.** Every signed-in tab or installed app is a device. Each one lists
   your other devices and can both send and receive.
-- **Sending.** Choose up to 10 images, then pick a device. A device can only
-  receive while Share is open in the foreground there, because someone has
-  to accept the transfer. Keep the sending page open until it finishes.
-- **Receiving.** Accept or decline the request. The receiver checks each image's
-  format and SHA-256 hash before showing it, and keeps it only in page memory
-  until it is downloaded or the page is closed.
+- **Sending files.** Choose up to 100 files of any type and size, then pick a
+  device. A device can only receive while Share is open in the foreground
+  there, because someone has to accept the transfer. Keep both pages open until
+  it finishes; the screen is kept awake meanwhile.
+- **Sending text.** Type or paste text in the Text tab (or paste anywhere on the
+  page) and pick a device. Text needs no accepting: it appears on the other
+  device with a Copy button, and a lone link also gets an Open button.
+- **Receiving.** Accept or decline a file request. Files are written to the
+  browser's private storage (OPFS) as they arrive, so their size is limited by
+  free space rather than memory, and each one's SHA-256 is checked before it is
+  listed. **Save** downloads a file, or on iPhone and iPad opens the share
+  sheet (Save Image, Save to Files). Received files are deleted when the list
+  is cleared or the page is closed.
 
 ## Repository
 
 - `apps/web`: Next.js web app (sender and receiver), Better Auth routes, and
-  the web app manifest and icons.
+  the web app manifest and icons (redraw them with
+  `node scripts/make-icons.mjs`).
 - `apps/signaling`: authenticated WebSocket signaling and ephemeral presence.
 - `packages/auth`: shared Better Auth (email link and email code) and MongoDB
   setup.
-- `packages/protocol`: transfer limits, image type detection, and shared
-  protocol types.
+- `packages/protocol`: transfer limits, offer validation, and the data channel
+  messages shared by sender and receiver.
 - `ops`: home-server Docker Compose and reverse-proxy configuration.
 
 ## Local development
@@ -62,14 +71,18 @@ secure pages. Use the deployed site for phone testing.
 
 ## Transfer limits
 
-The MVP supports batches of up to 10 JPEG, PNG, GIF, WebP, or HEIC images, with
-a maximum of 50 MiB per image and 100 MiB total per batch. A browser that cannot
-preview HEIC still offers the original file for explicit download.
+A batch holds up to 100 files of any type. There is no size limit: the sender
+streams each file from disk, and the receiver writes it to disk as it arrives,
+telling the sender how far it has got so that no more than 16 MiB is ever in
+flight. The receiver checks there is room before accepting. A browser without
+OPFS (a private window, for example) holds received files in memory instead,
+and accepts at most 1 GiB at a time. Text is limited to 1 MiB.
 
-No transfer history, upload endpoint, server-side image storage, or background
-queue is provided. Images stay in client memory until the user downloads or
-dismisses them. A TURN server can see connection metadata but only forwards
-encrypted WebRTC packets.
+The signaling server only sees how many items a transfer has and their sizes;
+file names, types, and contents travel peer to peer. No transfer history,
+upload endpoint, server-side storage, or background queue is provided. A TURN
+server can see connection metadata but only forwards encrypted WebRTC
+packets.
 
 ## Home-server deployment
 

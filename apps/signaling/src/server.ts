@@ -1,11 +1,7 @@
 import { createHmac, randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { getAuth } from "@share/auth";
-import {
-  MAX_BATCH_BYTES,
-  validateImageBatch,
-  type OfferedImage,
-} from "@share/protocol";
+import { validateOffer, type OfferedItem } from "@share/protocol";
 import { WebSocket, WebSocketServer } from "ws";
 
 const port = Number(process.env.SIGNALING_PORT ?? 3001);
@@ -41,7 +37,7 @@ type Transfer = {
   userId: string;
   senderId: string;
   receiverId: string;
-  files: OfferedImage[];
+  items: OfferedItem[];
   state: "pending" | "accepted" | "active";
   timeout: NodeJS.Timeout;
 };
@@ -253,25 +249,16 @@ async function onMessage(peer: Peer, raw: WebSocket.RawData, isBinary: boolean) 
   }
 
   if (message.type === "transfer.request") {
-    if (rateLimited(`transfer:${peer.userId}`, 10, 60_000)) {
+    // Text sends are quick and frequent, so allow a few more than one every 2 s.
+    if (rateLimited(`transfer:${peer.userId}`, 30, 60_000)) {
       sendError(peer, "RATE_LIMITED", "Too many transfer requests. Try again shortly.");
       return;
     }
-    const files = message.files;
+    const items = message.items;
     const transferId = message.transferId;
-    const invalid = Array.isArray(files)
-      ? validateImageBatch(files)
-      : "Invalid image list.";
+    const invalid = Array.isArray(items) ? validateOffer(items) : "Invalid item list.";
     if (invalid) {
-      sendError(peer, "INVALID_IMAGES", invalid);
-      return;
-    }
-    const totalBytes = (files as OfferedImage[]).reduce(
-      (sum, file) => sum + file.size,
-      0,
-    );
-    if (totalBytes > MAX_BATCH_BYTES) {
-      sendError(peer, "BATCH_TOO_LARGE", "The batch exceeds 100 MiB.");
+      sendError(peer, "INVALID_ITEMS", invalid);
       return;
     }
     if (
@@ -311,7 +298,8 @@ async function onMessage(peer: Peer, raw: WebSocket.RawData, isBinary: boolean) 
       userId: peer.userId,
       senderId: peer.clientId,
       receiverId: receiver.clientId!,
-      files: files as OfferedImage[],
+      // Only kinds and sizes pass through, whatever else the request carried.
+      items: (items as OfferedItem[]).map(({ kind, size }) => ({ kind, size })),
       state: "pending",
       timeout,
     };
@@ -323,7 +311,7 @@ async function onMessage(peer: Peer, raw: WebSocket.RawData, isBinary: boolean) 
       transferId,
       fromClientId: peer.clientId,
       fromLabel: peer.label,
-      files: transfer.files,
+      items: transfer.items,
     });
     send(peer, { type: "transfer.requested", transferId });
     publishPresence(peer.userId);
@@ -379,33 +367,6 @@ async function onMessage(peer: Peer, raw: WebSocket.RawData, isBinary: boolean) 
     });
     send(peer, { type: "transfer.complete", transferId });
     cancelTransfer(transfer, "complete", false);
-    return;
-  }
-
-  if (message.type === "transfer.progress") {
-    const transfer = activeTransfer(peer, transferId);
-    const bytesTransferred = message.bytesTransferred;
-    const totalBytes = message.totalBytes;
-    if (
-      !transfer ||
-      typeof bytesTransferred !== "number" ||
-      typeof totalBytes !== "number" ||
-      bytesTransferred < 0 ||
-      totalBytes < 0 ||
-      totalBytes > MAX_BATCH_BYTES ||
-      bytesTransferred > totalBytes
-    ) {
-      sendError(peer, "INVALID_PROGRESS", "Invalid transfer progress.");
-      return;
-    }
-    const otherId =
-      peer.clientId === transfer.senderId ? transfer.receiverId : transfer.senderId;
-    send(peersById.get(otherId), {
-      type: "transfer.progress",
-      transferId,
-      bytesTransferred,
-      totalBytes,
-    });
     return;
   }
 

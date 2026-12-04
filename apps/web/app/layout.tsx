@@ -6,7 +6,7 @@ const geist = Geist({ subsets: ["latin"], variable: "--font-sans" });
 
 export const metadata: Metadata = {
   title: "Share",
-  description: "Send images directly between your own devices.",
+  description: "Send files and text directly between your own devices.",
   applicationName: "Share",
   // Lets iOS run the page full-screen when it is added to the home screen.
   appleWebApp: {

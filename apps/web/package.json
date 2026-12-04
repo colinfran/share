@@ -8,6 +8,7 @@
     "start": "next start"
   },
   "dependencies": {
+    "@noble/hashes": "^2.4.0",
     "@share/auth": "*",
     "@share/protocol": "*",
     "better-auth": "^1.7.29",

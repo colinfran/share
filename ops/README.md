@@ -114,7 +114,7 @@ reachable only through Caddy, and MongoDB only from this machine (for
 `npm run dev`). Never publish port 27017 on a public interface. Configure router and host firewalls to allow
 only ports 80 and 443 (plus 3478 if you chose to forward it). Do not enable HTTP request-body logging,
 WebSocket frame logging, packet capture, or TURN verbose payload diagnostics.
-There is no image upload endpoint; only peer-to-peer WebRTC packets reach coturn.
+There is no upload endpoint; only peer-to-peer WebRTC packets reach coturn.
 
 Presence and transfer state live in signaling-process memory. A
 restart disconnects active transfers and clears presence; clients must reconnect

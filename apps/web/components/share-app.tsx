@@ -1,14 +1,26 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import { sha256 } from "@noble/hashes/sha2.js";
+import { bytesToHex } from "@noble/hashes/utils.js";
 import {
   ArrowDownIcon,
   ArrowUpIcon,
+  CheckIcon,
   CircleAlertIcon,
   CircleCheckIcon,
+  ClipboardPasteIcon,
+  CopyIcon,
   DownloadIcon,
+  ExternalLinkIcon,
+  FileArchiveIcon,
+  FileIcon,
   FileImageIcon,
-  ImagePlusIcon,
+  FileMusicIcon,
+  FilePlusIcon,
+  FilesIcon,
+  FileTextIcon,
+  FileVideoCameraIcon,
   InfoIcon,
   LaptopIcon,
   LockKeyholeIcon,
@@ -20,21 +32,24 @@ import {
   SmartphoneIcon,
   TabletIcon,
   Trash2Icon,
+  TypeIcon,
   XIcon,
 } from "lucide-react";
 import {
   CHUNK_BYTES,
-  MAX_BATCH_BYTES,
-  MAX_BATCH_FILES,
+  MAX_BATCH_ITEMS,
   MAX_BUFFERED_BYTES,
-  MAX_IMAGE_BYTES,
-  PREVIEWABLE_TYPES,
+  MAX_TEXT_BYTES,
+  MAX_UNSTORED_BYTES,
   SHA256_HEX,
-  sniffImageType,
-  validateImageBatch,
+  STORED_REPORT_BYTES,
+  cleanFileName,
+  cleanMimeType,
+  isTextOnly,
+  validateOffer,
   type DataChannelMessage,
-  type ImageType,
-  type OfferedImage,
+  type ItemKind,
+  type OfferedItem,
 } from "@share/protocol";
 import { AppLogo } from "@/components/app-logo";
 import { CenteredPage } from "@/components/centered-page";
@@ -42,7 +57,7 @@ import { SignIn } from "@/components/sign-in";
 import { Alert, AlertAction, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
+import { Button, buttonVariants } from "@/components/ui/button";
 import {
   Card,
   CardAction,
@@ -78,39 +93,75 @@ import {
 } from "@/components/ui/item";
 import { Progress } from "@/components/ui/progress";
 import { Spinner } from "@/components/ui/spinner";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Textarea } from "@/components/ui/textarea";
 import { authClient } from "@/lib/auth-client";
 import { deviceKind, deviceLabel } from "@/lib/device";
+import {
+  MEMORY_LIMIT_BYTES,
+  clearReceivedFiles,
+  getFileStore,
+  memorySink,
+  type Sink,
+} from "@/lib/incoming";
 import { cn } from "@/lib/utils";
 
 type DeviceStatus = "ready" | "busy" | "away";
 type Device = { clientId: string; label: string; status: DeviceStatus };
-type SelectedImage = { id: string; file: File; type: ImageType; size: number };
-type Incoming = { transferId: string; fromLabel: string; files: OfferedImage[] };
+type Mode = "files" | "text";
+type SelectedFile = { id: string; file: File };
+/** One thing being sent. */
+type Outgoing = { kind: "file"; file: File } | { kind: "text"; bytes: Uint8Array<ArrayBuffer> };
+type Incoming = { transferId: string; fromLabel: string; items: OfferedItem[]; bytes: number };
+type SendTransfer = {
+  id: string;
+  direction: "send";
+  peerLabel: string;
+  items: Outgoing[];
+  /** The server accepted the request and forwarded it to the receiver. */
+  requested: boolean;
+  /** Everything was sent and acknowledged; the channel may now close. */
+  finished?: boolean;
+};
+type ReceiveTransfer = {
+  id: string;
+  direction: "receive";
+  peerLabel: string;
+  items: OfferedItem[];
+  bytes: number;
+  /** Everything arrived and was checked; the channel may now close. */
+  finished?: boolean;
+};
 /** The one transfer this tab is part of, if any. */
-type Transfer =
-  | {
-      id: string;
-      direction: "send";
-      peerLabel: string;
-      images: SelectedImage[];
-      /** The server accepted the request and forwarded it to the receiver. */
-      requested: boolean;
-    }
-  | { id: string; direction: "receive"; peerLabel: string; files: OfferedImage[] };
-type ReceivedImage = { url: string; type: ImageType; size: number; previewable: boolean };
+type Transfer = SendTransfer | ReceiveTransfer;
+type ReceivedText = { id: string; kind: "text"; from: string; text: string };
+type ReceivedFile = {
+  id: string;
+  kind: "file";
+  from: string;
+  /** Named and typed as sent; on disk unless this browser lacks OPFS. */
+  file: File;
+  /** Typed application/octet-stream, so following it can only download. */
+  downloadUrl: string;
+  /** Set for raster images. */
+  previewUrl?: string;
+};
+type ReceivedItem = ReceivedText | ReceivedFile;
 /** What the transfer card shows while a transfer is under way. */
-type Active = { direction: "send" | "receive"; peerLabel: string; count: number; bytes: number };
+type Active = { direction: "send" | "receive"; peerLabel: string; what: string };
 /** How the last transfer ended, shown until dismissed or the next one starts. */
 type Outcome = { tone: "success" | "info"; title: string; description?: string };
-type CurrentFile = {
+/** The item being received. */
+type CurrentItem = {
   index: number;
+  kind: ItemKind;
   size: number;
-  type: ImageType;
-  sha256: string;
+  name: string;
+  mime: string;
   received: number;
-  parts: ArrayBuffer[];
+  sink: Sink;
 };
-type AckWaiter = { index: number; resolve: () => void; reject: (reason: Error) => void };
+type Waiter = { resolve: () => void; reject: (reason: Error) => void };
 
 const DEVICE_STATUS_TEXT: Record<DeviceStatus, string> = {
   ready: "Ready to receive",
@@ -135,27 +186,76 @@ const CANCEL_REASONS: Record<string, string> = {
 const CONNECT_TIMEOUT_MS = 25_000;
 const CONNECT_FAILED =
   "Couldn't connect to the other device. Devices on the same Wi-Fi usually connect directly; across networks (like a phone on cellular) the relay server has to be reachable from the internet.";
+/** The sender reads files from disk in blocks of this size. */
+const READ_BYTES = 1024 * 1024;
+/** Raster formats shown as thumbnails. SVG is left out on purpose: opened on
+ * its own, an SVG blob URL would run the file's scripts on this site. */
+const PREVIEW_TYPES = new Set([
+  "image/jpeg",
+  "image/png",
+  "image/gif",
+  "image/webp",
+  "image/avif",
+  "image/bmp",
+  "image/heic",
+  "image/heif",
+]);
+
+const encoder = new TextEncoder();
 
 /** Thrown to unwind a send or receive after the transfer ended; never shown. */
 class TransferEnded extends Error {}
 
 function bytesLabel(bytes: number) {
-  if (bytes === 0) return "0\u00a0KiB";
-  if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))}\u00a0KiB`;
-  const mebibytes = bytes / (1024 * 1024);
-  const shown =
-    mebibytes >= 10 || Number.isInteger(mebibytes) ? Math.round(mebibytes) : mebibytes.toFixed(1);
-  return `${shown}\u00a0MiB`;
+  if (bytes < 1024 * 1024) {
+    return `${bytes === 0 ? 0 : Math.max(1, Math.round(bytes / 1024))} KiB`;
+  }
+  const [value, unit] =
+    bytes < 1024 ** 3 ? [bytes / 1024 ** 2, "MiB"] : [bytes / 1024 ** 3, "GiB"];
+  const shown = value >= 10 || Number.isInteger(value) ? Math.round(value) : value.toFixed(1);
+  return `${shown} ${unit}`;
 }
 
-function imagesLabel(count: number) {
-  return `${count} image${count === 1 ? "" : "s"}`;
+/** "3 files", or "text" for a transfer that is a piece of text. */
+function whatLabel(items: readonly { kind: ItemKind }[]) {
+  if (items.length === 1 && items[0]!.kind === "text") return "text";
+  return `${items.length} file${items.length === 1 ? "" : "s"}`;
 }
 
-function hex(bytes: ArrayBuffer) {
-  return Array.from(new Uint8Array(bytes), (value) =>
-    value.toString(16).padStart(2, "0"),
-  ).join("");
+function sizeOf(item: Outgoing) {
+  return item.kind === "file" ? item.file.size : item.bytes.byteLength;
+}
+
+/** The URL, when the whole text is one web link. */
+function singleLink(text: string) {
+  const trimmed = text.trim();
+  if (/\s/.test(trimmed)) return undefined;
+  try {
+    const url = new URL(trimmed);
+    return url.protocol === "https:" || url.protocol === "http:" ? url.href : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** iPhone and iPad save through the share sheet ("Save Image", "Save to Files"):
+ * a download from the home-screen app has nowhere to go. */
+function prefersShareSheet() {
+  const ua = navigator.userAgent;
+  return /iPhone|iPad|iPod/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1);
+}
+
+async function readBlock(file: File, start: number, end: number) {
+  let buffer: ArrayBuffer;
+  try {
+    buffer = await file.slice(start, end).arrayBuffer();
+  } catch {
+    throw new Error(`${file.name} couldn't be read. It may have been moved or changed.`);
+  }
+  if (buffer.byteLength !== end - start) {
+    throw new Error(`${file.name} changed after it was chosen.`);
+  }
+  return new Uint8Array(buffer);
 }
 
 /** Resolves once the channel's send buffer drains below its low threshold. */
@@ -178,6 +278,20 @@ function drained(channel: RTCDataChannel) {
   });
 }
 
+/** Why this device can't take a transfer of this size, if it can't. */
+async function storageProblem(bytes: number) {
+  const store = await getFileStore();
+  if (!store.onDisk) {
+    return bytes > MEMORY_LIMIT_BYTES
+      ? `This browser can't save files to disk here (in a private window, for example), so it can receive at most ${bytesLabel(MEMORY_LIMIT_BYTES)} at a time.`
+      : undefined;
+  }
+  const free = await store.freeBytes();
+  if (free !== undefined && bytes > free) {
+    return `Not enough space on this device: the files need ${bytesLabel(bytes)} and ${bytesLabel(free)} is available.`;
+  }
+}
+
 export default function ShareApp() {
   const session = authClient.useSession();
   const userId = session.data?.user.id;
@@ -191,16 +305,18 @@ export default function ShareApp() {
   const [error, setError] = useState("");
   /** What the current transfer is doing, in words. */
   const [status, setStatus] = useState("");
-  /** Percent of the current transfer's bytes sent, once sending starts. */
+  /** Percent of the current transfer's bytes stored on the receiver. */
   const [progress, setProgress] = useState<number>();
   const [outcome, setOutcome] = useState<Outcome>();
   const [connected, setConnected] = useState(false);
   const [selfLabel, setSelfLabel] = useState("");
   const [devices, setDevices] = useState<Device[]>([]);
-  const [selected, setSelected] = useState<SelectedImage[]>([]);
+  const [mode, setMode] = useState<Mode>("files");
+  const [selected, setSelected] = useState<SelectedFile[]>([]);
+  const [text, setText] = useState("");
   const [incoming, setIncoming] = useState<Incoming>();
   const [active, setActive] = useState<Active>();
-  const [images, setImages] = useState<ReceivedImage[]>([]);
+  const [received, setReceived] = useState<ReceivedItem[]>([]);
   const [dragging, setDragging] = useState(false);
 
   const socketRef = useRef<WebSocket | undefined>(undefined);
@@ -208,11 +324,20 @@ export default function ShareApp() {
   const channelRef = useRef<RTCDataChannel | undefined>(undefined);
   const transferRef = useRef<Transfer | undefined>(undefined);
   const iceQueueRef = useRef<RTCIceCandidateInit[]>([]);
-  const currentFileRef = useRef<CurrentFile | undefined>(undefined);
-  const receivedCountRef = useRef(0);
   const dataQueueRef = useRef(Promise.resolve());
-  const ackRef = useRef<AckWaiter | undefined>(undefined);
-  const imageUrlsRef = useRef<string[]>([]);
+  // Receiving.
+  const currentItemRef = useRef<CurrentItem | undefined>(undefined);
+  /** Items of this batch that arrived and checked out. */
+  const receivedCountRef = useRef(0);
+  /** Bytes of this batch's finished items. */
+  const storedBaseRef = useRef(0);
+  const lastReportRef = useRef({ bytes: 0, at: 0 });
+  const urlsRef = useRef<string[]>([]);
+  // Sending.
+  /** Bytes of this batch the receiver reports as stored. */
+  const storedRef = useRef(0);
+  const storedWaiterRef = useRef<Waiter | undefined>(undefined);
+  const ackRef = useRef<(Waiter & { index: number }) | undefined>(undefined);
 
   const signalingHTTPOrigin =
     process.env.NEXT_PUBLIC_SIGNALING_HTTP_URL ??
@@ -230,10 +355,15 @@ export default function ShareApp() {
     peerRef.current?.close();
     channelRef.current = undefined;
     peerRef.current = undefined;
-    currentFileRef.current = undefined;
+    currentItemRef.current?.sink.discard();
+    currentItemRef.current = undefined;
     iceQueueRef.current = [];
+    // A message still being handled may wait forever on a discarded file.
+    dataQueueRef.current = Promise.resolve();
     ackRef.current?.reject(new TransferEnded());
     ackRef.current = undefined;
+    storedWaiterRef.current?.reject(new TransferEnded());
+    storedWaiterRef.current = undefined;
   }, []);
 
   /** Forgets the current transfer on this side. */
@@ -261,6 +391,32 @@ export default function ShareApp() {
       endTransfer();
     },
     [endTransfer, send],
+  );
+
+  const showProgress = useCallback(
+    (direction: "send" | "receive", done: number, total: number) => {
+      setStatus(
+        `${direction === "send" ? "Sending" : "Receiving"} ${bytesLabel(done)} of ${bytesLabel(total)}… Keep this page open.`,
+      );
+      setProgress(total > 0 ? Math.min(100, (done / total) * 100) : undefined);
+    },
+    [],
+  );
+
+  /** A channel that closes before the transfer finished means it failed. */
+  const watchClose = useCallback(
+    (transferId: string, channel: RTCDataChannel) => {
+      channel.onclose = () => {
+        const transfer = transferRef.current;
+        if (transfer?.id === transferId && !transfer.finished) {
+          failTransfer(
+            transferId,
+            new Error("The connection closed before the transfer finished."),
+          );
+        }
+      };
+    },
+    [failTransfer],
   );
 
   const flushIce = useCallback(async (peer: RTCPeerConnection) => {
@@ -307,99 +463,149 @@ export default function ShareApp() {
 
   // ---- Receiving -----------------------------------------------------------
 
+  /** Tells the sender how much is stored (it waits when too far ahead) and
+   * updates this side's progress, both throttled. */
+  const reportStored = useCallback(
+    (transfer: ReceiveTransfer, bytes: number) => {
+      if (transferRef.current !== transfer) return;
+      const last = lastReportRef.current;
+      const done = bytes >= transfer.bytes;
+      const channel = channelRef.current;
+      if ((done || bytes - last.bytes >= STORED_REPORT_BYTES) && channel?.readyState === "open") {
+        last.bytes = bytes;
+        channel.send(JSON.stringify({ type: "stored", bytes } satisfies DataChannelMessage));
+      }
+      const now = performance.now();
+      if (done || now - last.at >= 250) {
+        last.at = now;
+        showProgress("receive", bytes, transfer.bytes);
+      }
+    },
+    [showProgress],
+  );
+
   const handleData = useCallback(
     async (data: string | ArrayBuffer) => {
       const transfer = transferRef.current;
       if (transfer?.direction !== "receive") throw new TransferEnded();
 
       if (typeof data !== "string") {
-        const current = currentFileRef.current;
-        if (!current) throw new Error("Received image data without a manifest.");
+        const current = currentItemRef.current;
+        if (!current) throw new Error("Received data before the item it belongs to.");
         current.received += data.byteLength;
         if (current.received > current.size) {
-          throw new Error("Received more image data than declared.");
+          throw new Error("Received more data than the sender announced.");
         }
-        current.parts.push(data);
+        current.sink.write(data);
         return;
       }
 
       const message = JSON.parse(data) as Record<string, unknown>;
-      if (message.type === "file-start") {
-        if (
-          typeof message.index !== "number" ||
-          typeof message.size !== "number" ||
-          typeof message.mime !== "string" ||
-          typeof message.sha256 !== "string" ||
-          !SHA256_HEX.test(message.sha256) ||
-          !Number.isSafeInteger(message.size) ||
-          message.size <= 0 ||
-          message.size > MAX_IMAGE_BYTES
-        ) {
-          throw new Error("The sender provided an invalid image manifest.");
-        }
-        const expected = transfer.files[message.index];
+      if (message.type === "item-start") {
+        const index = receivedCountRef.current;
+        const expected = transfer.items[index];
         if (
           !expected ||
-          message.index !== receivedCountRef.current ||
-          expected.size !== message.size ||
-          expected.type !== message.mime ||
-          currentFileRef.current
+          currentItemRef.current ||
+          message.index !== index ||
+          message.kind !== expected.kind ||
+          message.size !== expected.size
         ) {
-          throw new Error("Image metadata does not match the accepted request.");
+          throw new Error("What arrived doesn't match the accepted request.");
         }
-        currentFileRef.current = {
-          index: message.index,
-          size: message.size,
-          type: expected.type,
-          sha256: message.sha256,
+        const base = storedBaseRef.current;
+        const onStored = (bytes: number) => reportStored(transfer, base + bytes);
+        let sink: Sink;
+        if (expected.kind === "file") {
+          const store = await getFileStore();
+          if (transferRef.current !== transfer) throw new TransferEnded();
+          sink = store.open(onStored, (reason) => failTransfer(transfer.id, reason));
+        } else {
+          sink = memorySink(onStored);
+        }
+        currentItemRef.current = {
+          index,
+          kind: expected.kind,
+          size: expected.size,
+          name: cleanFileName(message.name),
+          mime: cleanMimeType(message.mime),
           received: 0,
-          parts: [],
+          sink,
         };
         return;
       }
 
-      if (message.type === "file-end") {
-        const current = currentFileRef.current;
+      if (message.type === "item-end") {
+        const current = currentItemRef.current;
         if (!current || current.received !== current.size) {
-          throw new Error("The received image is incomplete.");
+          throw new Error("An item arrived incomplete.");
         }
-        const blob = new Blob(current.parts, { type: current.type });
-        const head = new Uint8Array(await blob.slice(0, 16).arrayBuffer());
-        if (sniffImageType(head) !== current.type) {
-          throw new Error("The image bytes do not match the declared format.");
+        if (typeof message.sha256 !== "string" || !SHA256_HEX.test(message.sha256)) {
+          throw new Error("The sender sent an invalid checksum.");
         }
-        const digest = hex(await crypto.subtle.digest("SHA-256", await blob.arrayBuffer()));
-        if (digest !== current.sha256) {
-          throw new Error("Image integrity verification failed.");
+        const { blob, sha256: digest } = await current.sink.finish();
+        if (transferRef.current !== transfer) throw new TransferEnded();
+        if (digest !== message.sha256) {
+          throw new Error(
+            current.kind === "text"
+              ? "The text was damaged on the way."
+              : `${current.name} was damaged on the way.`,
+          );
         }
+        currentItemRef.current = undefined;
+        storedBaseRef.current += current.size;
 
-        const url = URL.createObjectURL(blob);
-        imageUrlsRef.current.push(url);
-        setImages((previous) => [
-          ...previous,
-          {
-            url,
-            type: current.type,
-            size: current.size,
-            previewable: PREVIEWABLE_TYPES.includes(current.type),
-          },
+        let item: ReceivedItem;
+        if (current.kind === "text") {
+          item = {
+            id: crypto.randomUUID(),
+            kind: "text",
+            from: transfer.peerLabel,
+            text: await blob.text(),
+          };
+        } else {
+          const file = new File([blob], current.name, {
+            type: current.mime || "application/octet-stream",
+          });
+          const downloadUrl = URL.createObjectURL(
+            new Blob([blob], { type: "application/octet-stream" }),
+          );
+          const previewUrl = PREVIEW_TYPES.has(current.mime)
+            ? URL.createObjectURL(file)
+            : undefined;
+          urlsRef.current.push(downloadUrl, ...(previewUrl ? [previewUrl] : []));
+          item = {
+            id: crypto.randomUUID(),
+            kind: "file",
+            from: transfer.peerLabel,
+            file,
+            downloadUrl,
+            previewUrl,
+          };
+        }
+        // Newest transfer first, each one's items in the order they were sent.
+        const position = receivedCountRef.current;
+        setReceived((previous) => [
+          ...previous.slice(0, position),
+          item,
+          ...previous.slice(position),
         ]);
         channelRef.current?.send(
-          JSON.stringify({ type: "file-ack", index: current.index } satisfies DataChannelMessage),
+          JSON.stringify({ type: "item-ack", index: current.index } satisfies DataChannelMessage),
         );
         receivedCountRef.current += 1;
-        currentFileRef.current = undefined;
         return;
       }
 
       if (message.type === "batch-end") {
-        if (receivedCountRef.current !== transfer.files.length) {
-          throw new Error("The batch ended before all images were verified.");
+        if (receivedCountRef.current !== transfer.items.length) {
+          throw new Error("The transfer ended before everything arrived.");
         }
+        transfer.finished = true;
         send({ type: "transfer.complete", transferId: transfer.id });
       }
     },
-    [send],
+    [failTransfer, reportStored, send],
   );
 
   const answerOffer = useCallback(
@@ -409,7 +615,8 @@ export default function ShareApp() {
         const channel = event.channel;
         channel.binaryType = "arraybuffer";
         channelRef.current = channel;
-        channel.onopen = () => setStatus("Receiving images…");
+        watchClose(transferId, channel);
+        channel.onopen = () => setStatus("Receiving… Keep this page open.");
         channel.onmessage = (message: MessageEvent<string | ArrayBuffer>) => {
           dataQueueRef.current = dataQueueRef.current
             .then(() => handleData(message.data))
@@ -421,87 +628,112 @@ export default function ShareApp() {
       await peer.setLocalDescription(await peer.createAnswer());
       send({ type: "rtc.answer", transferId, description: peer.localDescription });
     },
-    [createPeer, failTransfer, flushIce, handleData, send],
+    [createPeer, failTransfer, flushIce, handleData, send, watchClose],
   );
 
   // ---- Sending -------------------------------------------------------------
 
-  const sendBatch = useCallback(
-    async (transferId: string, channel: RTCDataChannel) => {
-      const transfer = transferRef.current;
-      if (transfer?.id !== transferId || transfer.direction !== "send") {
-        throw new TransferEnded();
-      }
-      const totalBytes = transfer.images.reduce((sum, image) => sum + image.size, 0);
-      let completed = 0;
-      let lastReport = 0;
-      const report = (sent: number, force = false) => {
-        const now = performance.now();
-        if (!force && now - lastReport < 250) return;
-        lastReport = now;
-        setStatus(
-          `Sending ${bytesLabel(sent)} of ${bytesLabel(totalBytes)}… Keep this page open.`,
-        );
-        setProgress(totalBytes > 0 ? (sent / totalBytes) * 100 : 0);
-        send({ type: "transfer.progress", transferId, bytesTransferred: sent, totalBytes });
-      };
+  const sendBatch = useCallback(async (transferId: string, channel: RTCDataChannel) => {
+    const transfer = transferRef.current;
+    if (transfer?.id !== transferId || transfer.direction !== "send") {
+      throw new TransferEnded();
+    }
+    const maxMessage = peerRef.current?.sctp?.maxMessageSize;
+    const chunkBytes = maxMessage ? Math.min(CHUNK_BYTES, maxMessage) : CHUNK_BYTES;
+    const storedMore = () =>
+      new Promise<void>((resolve, reject) => {
+        storedWaiterRef.current = { resolve, reject };
+      });
+    let sent = 0;
 
-      for (const [index, image] of transfer.images.entries()) {
-        const bytes = await image.file.arrayBuffer();
-        if (bytes.byteLength !== image.size) {
-          throw new Error(`${image.file.name} changed after it was selected.`);
-        }
-        const sha256 = hex(await crypto.subtle.digest("SHA-256", bytes));
-        channel.send(
-          JSON.stringify({
-            type: "file-start",
-            index,
-            size: image.size,
-            mime: image.type,
-            sha256,
-          } satisfies DataChannelMessage),
-        );
-        for (let offset = 0; offset < bytes.byteLength; offset += CHUNK_BYTES) {
+    for (const [index, item] of transfer.items.entries()) {
+      const size = sizeOf(item);
+      channel.send(
+        JSON.stringify({
+          type: "item-start",
+          index,
+          kind: item.kind,
+          size,
+          ...(item.kind === "file" ? { name: item.file.name, mime: item.file.type } : {}),
+        } satisfies DataChannelMessage),
+      );
+      const hash = sha256.create();
+      for (let offset = 0; offset < size; offset += READ_BYTES) {
+        const end = Math.min(size, offset + READ_BYTES);
+        const block =
+          item.kind === "text"
+            ? item.bytes.subarray(offset, end)
+            : await readBlock(item.file, offset, end);
+        hash.update(block);
+        for (let at = 0; at < block.length; at += chunkBytes) {
           if (transferRef.current?.id !== transferId) throw new TransferEnded();
           if (channel.readyState !== "open") {
             throw new Error("The connection closed while sending.");
           }
           if (channel.bufferedAmount > MAX_BUFFERED_BYTES) await drained(channel);
-          channel.send(bytes.slice(offset, offset + CHUNK_BYTES));
-          report(completed + Math.min(offset + CHUNK_BYTES, bytes.byteLength));
+          while (sent - storedRef.current > MAX_UNSTORED_BYTES) await storedMore();
+          const piece = block.slice(at, at + chunkBytes);
+          channel.send(piece);
+          sent += piece.byteLength;
         }
-        const acknowledged = new Promise<void>((resolve, reject) => {
-          ackRef.current = { index, resolve, reject };
-        });
-        channel.send(JSON.stringify({ type: "file-end" } satisfies DataChannelMessage));
-        await acknowledged;
-        completed += image.size;
-        report(completed, true);
       }
-      channel.send(JSON.stringify({ type: "batch-end" } satisfies DataChannelMessage));
-      setStatus("Waiting for the other device to finish verifying…");
-    },
-    [send],
-  );
+      const acknowledged = new Promise<void>((resolve, reject) => {
+        ackRef.current = { index, resolve, reject };
+      });
+      channel.send(
+        JSON.stringify({
+          type: "item-end",
+          sha256: bytesToHex(hash.digest()),
+        } satisfies DataChannelMessage),
+      );
+      await acknowledged;
+    }
+    channel.send(JSON.stringify({ type: "batch-end" } satisfies DataChannelMessage));
+    transfer.finished = true;
+    setStatus("Waiting for the other device to finish…");
+  }, []);
 
   const startOffer = useCallback(
     async (transferId: string) => {
+      const transfer = transferRef.current;
+      if (transfer?.id !== transferId || transfer.direction !== "send") return;
+      const total = transfer.items.reduce((sum, item) => sum + sizeOf(item), 0);
       const peer = await createPeer(transferId);
-      const channel = peer.createDataChannel("share-images", { ordered: true });
+      const channel = peer.createDataChannel("share", { ordered: true });
       channel.binaryType = "arraybuffer";
       channel.bufferedAmountLowThreshold = MAX_BUFFERED_BYTES / 4;
       channelRef.current = channel;
+      storedRef.current = 0;
+      watchClose(transferId, channel);
+      let lastShown = 0;
       channel.onmessage = (event: MessageEvent<string | ArrayBuffer>) => {
         if (typeof event.data !== "string") return;
-        const message = JSON.parse(event.data) as Partial<DataChannelMessage>;
-        const waiter = ackRef.current;
-        if (message.type === "file-ack" && waiter && message.index === waiter.index) {
-          ackRef.current = undefined;
-          waiter.resolve();
+        let message: Record<string, unknown>;
+        try {
+          message = JSON.parse(event.data) as Record<string, unknown>;
+        } catch {
+          return;
+        }
+        if (message.type === "stored" && typeof message.bytes === "number") {
+          storedRef.current = Math.max(storedRef.current, Math.min(message.bytes, total));
+          const now = performance.now();
+          if (storedRef.current === total || now - lastShown >= 250) {
+            lastShown = now;
+            showProgress("send", storedRef.current, total);
+          }
+          const waiter = storedWaiterRef.current;
+          storedWaiterRef.current = undefined;
+          waiter?.resolve();
+        } else if (message.type === "item-ack") {
+          const waiter = ackRef.current;
+          if (waiter && message.index === waiter.index) {
+            ackRef.current = undefined;
+            waiter.resolve();
+          }
         }
       };
       channel.onopen = () => {
-        setStatus("Sending images… Keep this page open.");
+        setStatus("Sending… Keep this page open.");
         void sendBatch(transferId, channel).catch((reason: unknown) =>
           failTransfer(transferId, reason),
         );
@@ -509,7 +741,7 @@ export default function ShareApp() {
       await peer.setLocalDescription(await peer.createOffer());
       send({ type: "rtc.offer", transferId, description: peer.localDescription });
     },
-    [createPeer, failTransfer, send, sendBatch],
+    [createPeer, failTransfer, send, sendBatch, showProgress, watchClose],
   );
 
   // ---- Signaling -----------------------------------------------------------
@@ -537,27 +769,37 @@ export default function ShareApp() {
           return;
         case "transfer.request": {
           const transferId = message.transferId;
-          const files = Array.isArray(message.files) ? (message.files as OfferedImage[]) : [];
+          const items = Array.isArray(message.items) ? (message.items as OfferedItem[]) : [];
           if (typeof transferId !== "string") return;
-          if (transfer || validateImageBatch(files)) {
+          if (transfer || validateOffer(items)) {
             send({ type: "transfer.reject", transferId });
             return;
           }
           const fromLabel =
             typeof message.fromLabel === "string" ? message.fromLabel : "Another device";
-          transferRef.current = { id: transferId, direction: "receive", peerLabel: fromLabel, files };
-          receivedCountRef.current = 0;
-          setError("");
-          setOutcome(undefined);
-          setIncoming({ transferId, fromLabel, files });
-          setActive({
+          const bytes = items.reduce((sum, item) => sum + item.size, 0);
+          transferRef.current = {
+            id: transferId,
             direction: "receive",
             peerLabel: fromLabel,
-            count: files.length,
-            bytes: files.reduce((sum, file) => sum + file.size, 0),
-          });
-          setStatus("");
+            items,
+            bytes,
+          };
+          receivedCountRef.current = 0;
+          storedBaseRef.current = 0;
+          lastReportRef.current = { bytes: 0, at: 0 };
+          setError("");
+          setOutcome(undefined);
+          setActive({ direction: "receive", peerLabel: fromLabel, what: whatLabel(items) });
           setProgress(undefined);
+          if (isTextOnly(items)) {
+            // Text is small and comes from one of this account's own devices.
+            send({ type: "transfer.accept", transferId });
+            setStatus("Connecting…");
+          } else {
+            setStatus("");
+            setIncoming({ transferId, fromLabel, items, bytes });
+          }
           return;
         }
         case "transfer.requested":
@@ -604,29 +846,34 @@ export default function ShareApp() {
           }
           return;
         }
-        case "transfer.progress":
-          if (current?.direction === "receive") {
-            const done = Number(message.bytesTransferred) || 0;
-            const total = Number(message.totalBytes) || 0;
-            setStatus(`Receiving ${bytesLabel(done)} of ${bytesLabel(total)}…`);
-            setProgress(total > 0 ? Math.min(100, (done / total) * 100) : undefined);
-          }
-          return;
         case "transfer.complete":
           if (current?.direction === "send") {
-            setSelected([]);
-            endTransfer({
-              tone: "success",
-              title: `Sent ${imagesLabel(current.images.length)} to ${current.peerLabel}`,
-              description: "Every file was verified on arrival.",
-            });
+            const sentText = isTextOnly(
+              current.items.map((item) => ({ kind: item.kind, size: sizeOf(item) })),
+            );
+            if (sentText) setText("");
+            else setSelected([]);
+            endTransfer(
+              sentText
+                ? { tone: "success", title: `Sent text to ${current.peerLabel}` }
+                : {
+                    tone: "success",
+                    title: `Sent ${whatLabel(current.items)} to ${current.peerLabel}`,
+                    description: "Every file was checked on arrival.",
+                  },
+            );
           } else if (current) {
-            endTransfer({
-              tone: "success",
-              title: `Received ${imagesLabel(current.files.length)} from ${current.peerLabel}`,
-              description:
-                "Every file was verified. Save the ones you want before closing this page.",
-            });
+            // Received text shows up at the top of the list; that says enough.
+            endTransfer(
+              isTextOnly(current.items)
+                ? undefined
+                : {
+                    tone: "success",
+                    title: `Received ${whatLabel(current.items)} from ${current.peerLabel}`,
+                    description:
+                      "Every file was checked. Save the ones you want before closing this page.",
+                  },
+            );
           }
           return;
         case "transfer.cancelled":
@@ -730,9 +977,10 @@ export default function ShareApp() {
       socket?.close();
       transferRef.current = undefined;
       disposePeer();
-      imageUrlsRef.current.forEach(URL.revokeObjectURL);
-      imageUrlsRef.current = [];
-      setImages([]);
+      urlsRef.current.forEach(URL.revokeObjectURL);
+      urlsRef.current = [];
+      clearReceivedFiles();
+      setReceived([]);
       setIncoming(undefined);
       setActive(undefined);
       setStatus("");
@@ -743,82 +991,169 @@ export default function ShareApp() {
     };
   }, [disposePeer, userId]);
 
+  // A phone that locks mid-transfer drops the connection, so keep the screen
+  // on while one runs. The lock is lost when the page is hidden; take it again.
+  const transferring = Boolean(active);
+  useEffect(() => {
+    if (!transferring || !("wakeLock" in navigator)) return;
+    let lock: WakeLockSentinel | undefined;
+    let done = false;
+    const acquire = () => {
+      if (done || document.visibilityState !== "visible") return;
+      navigator.wakeLock.request("screen").then(
+        (sentinel) => {
+          if (done) void sentinel.release();
+          else lock = sentinel;
+        },
+        () => undefined,
+      );
+    };
+    acquire();
+    document.addEventListener("visibilitychange", acquire);
+    return () => {
+      done = true;
+      document.removeEventListener("visibilitychange", acquire);
+      void lock?.release();
+    };
+  }, [transferring]);
+
   // ---- Actions -------------------------------------------------------------
 
-  /** Checks newly chosen images and adds them to (or replaces) the selection. */
-  const pickFiles = async (files: File[], append: boolean) => {
+  /** Adds files to the selection, refusing ones that can't be read (folders). */
+  const addFiles = async (files: File[]) => {
     if (transferRef.current || files.length === 0) return;
     setError("");
-    const chosen: SelectedImage[] = [];
-    for (const file of files) {
-      const type = sniffImageType(new Uint8Array(await file.slice(0, 16).arrayBuffer()));
-      if (!type) {
-        setError(`${file.name} isn't a JPEG, PNG, GIF, WebP, or HEIC image.`);
-        return;
-      }
-      chosen.push({ id: crypto.randomUUID(), file, type, size: file.size });
-    }
-    const batch = append ? [...selected, ...chosen] : chosen;
-    const invalid = validateImageBatch(batch.map(({ size, type }) => ({ size, type })));
-    if (invalid) {
-      setError(invalid);
+    setMode("files");
+    if (selected.length + files.length > MAX_BATCH_ITEMS) {
+      setError(`Send at most ${MAX_BATCH_ITEMS} files at a time.`);
       return;
     }
-    setSelected(batch);
+    for (const file of files) {
+      try {
+        await file.slice(0, 1).arrayBuffer();
+      } catch {
+        setError(`${file.name} can't be read. Folders can't be sent; choose the files inside.`);
+        return;
+      }
+    }
+    setSelected((previous) => [
+      ...previous,
+      ...files.map((file) => ({ id: crypto.randomUUID(), file })),
+    ]);
   };
 
-  const onFilesChosen = (event: React.ChangeEvent<HTMLInputElement>, append: boolean) => {
+  // Pasting anywhere outside a text box adds the clipboard's files, or its text.
+  const onPaste = (event: ClipboardEvent) => {
+    if (!userId || transferRef.current) return;
+    if (event.target instanceof Element && event.target.closest("input, textarea, [contenteditable]")) {
+      return;
+    }
+    const data = event.clipboardData;
+    const files = Array.from(data?.files ?? []);
+    const pasted = data?.getData("text/plain") ?? "";
+    if (files.length > 0) {
+      event.preventDefault();
+      void addFiles(files);
+    } else if (pasted) {
+      event.preventDefault();
+      setError("");
+      setMode("text");
+      setText(pasted);
+    }
+  };
+  const onPasteRef = useRef(onPaste);
+  useEffect(() => {
+    onPasteRef.current = onPaste;
+  });
+  useEffect(() => {
+    const listener = (event: ClipboardEvent) => onPasteRef.current(event);
+    document.addEventListener("paste", listener);
+    return () => document.removeEventListener("paste", listener);
+  }, []);
+
+  const onFilesChosen = (event: React.ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(event.currentTarget.files ?? []);
     // Clear the input so choosing the same files again still fires a change.
     event.currentTarget.value = "";
-    void pickFiles(files, append);
+    void addFiles(files);
   };
 
   const onDrop = (event: React.DragEvent<HTMLElement>) => {
     event.preventDefault();
     setDragging(false);
-    void pickFiles(Array.from(event.dataTransfer.files), selected.length > 0);
+    void addFiles(Array.from(event.dataTransfer.files));
   };
 
   const removeSelected = (id: string) => {
-    setSelected((previous) => previous.filter((image) => image.id !== id));
+    setSelected((previous) => previous.filter((entry) => entry.id !== id));
   };
 
+  const pasteFromClipboard = async () => {
+    try {
+      const value = await navigator.clipboard.readText();
+      if (value) {
+        setError("");
+        setText(value);
+      } else {
+        setError("The clipboard has no text in it.");
+      }
+    } catch {
+      setError("Couldn't read the clipboard. Paste into the box instead.");
+    }
+  };
+
+  const textBytes = encoder.encode(text).byteLength;
+  const textTooLong = textBytes > MAX_TEXT_BYTES;
+  const payloadReady =
+    mode === "files" ? selected.length > 0 : text.trim() !== "" && !textTooLong;
+
   const sendTo = (device: Device) => {
-    if (transferRef.current || selected.length === 0) return;
+    if (transferRef.current || !payloadReady) return;
+    const items: Outgoing[] =
+      mode === "text"
+        ? [{ kind: "text", bytes: encoder.encode(text) }]
+        : selected.map(({ file }) => ({ kind: "file", file }));
     const transferId = crypto.randomUUID();
     transferRef.current = {
       id: transferId,
       direction: "send",
       peerLabel: device.label,
-      images: selected,
+      items,
       requested: false,
     };
     setError("");
     setOutcome(undefined);
-    setActive({
-      direction: "send",
-      peerLabel: device.label,
-      count: selected.length,
-      bytes: selected.reduce((sum, image) => sum + image.size, 0),
-    });
+    setActive({ direction: "send", peerLabel: device.label, what: whatLabel(items) });
     setStatus(`Asking ${device.label} to accept…`);
     setProgress(undefined);
     send({
       type: "transfer.request",
       transferId,
       targetClientId: device.clientId,
-      files: selected.map(({ size, type }) => ({ size, type })),
+      items: items.map((item) => ({ kind: item.kind, size: sizeOf(item) })),
     });
   };
 
-  const respond = (accept: boolean) => {
+  const respond = async (accept: boolean) => {
     const transfer = transferRef.current;
     if (transfer?.direction !== "receive") return;
-    send({ type: accept ? "transfer.accept" : "transfer.reject", transferId: transfer.id });
     setIncoming(undefined);
-    if (accept) setStatus("Connecting…");
-    else endTransfer();
+    if (!accept) {
+      send({ type: "transfer.reject", transferId: transfer.id });
+      endTransfer();
+      return;
+    }
+    setStatus("Checking free space…");
+    const problem = await storageProblem(transfer.bytes);
+    if (transferRef.current !== transfer) return;
+    if (problem) {
+      send({ type: "transfer.reject", transferId: transfer.id });
+      endTransfer();
+      setError(problem);
+      return;
+    }
+    send({ type: "transfer.accept", transferId: transfer.id });
+    setStatus("Connecting…");
   };
 
   const cancel = () => {
@@ -828,18 +1163,29 @@ export default function ShareApp() {
     endTransfer();
   };
 
-  const download = (image: ReceivedImage, index: number) => {
-    const extension = image.type.split("/")[1] ?? "img";
+  const download = (item: ReceivedFile) => {
     const anchor = document.createElement("a");
-    anchor.href = image.url;
-    anchor.download = `share-${index + 1}.${extension}`;
+    anchor.href = item.downloadUrl;
+    anchor.download = item.file.name;
     anchor.click();
   };
 
-  const clearImages = () => {
-    imageUrlsRef.current.forEach(URL.revokeObjectURL);
-    imageUrlsRef.current = [];
-    setImages([]);
+  const save = (item: ReceivedFile) => {
+    if (prefersShareSheet() && navigator.canShare?.({ files: [item.file] })) {
+      navigator.share({ files: [item.file] }).catch((reason: unknown) => {
+        if (reason instanceof DOMException && reason.name === "AbortError") return;
+        download(item);
+      });
+      return;
+    }
+    download(item);
+  };
+
+  const clearReceived = () => {
+    urlsRef.current.forEach(URL.revokeObjectURL);
+    urlsRef.current = [];
+    setReceived([]);
+    clearReceivedFiles();
   };
 
   // ---- Views ---------------------------------------------------------------
@@ -878,17 +1224,18 @@ export default function ShareApp() {
 
   const user = session.data.user;
   const busy = Boolean(active);
-  const selectedBytes = selected.reduce((sum, image) => sum + image.size, 0);
-  const incomingBytes = incoming?.files.reduce((sum, file) => sum + file.size, 0) ?? 0;
+  const selectedBytes = selected.reduce((sum, entry) => sum + entry.file.size, 0);
+  const selectedLabel = whatLabel(selected.map(() => ({ kind: "file" as const })));
+  const canReadClipboard = Boolean(navigator.clipboard?.readText);
   const announcement = incoming
-    ? `${incoming.fromLabel} wants to send ${imagesLabel(incoming.files.length)}.`
+    ? `${incoming.fromLabel} wants to send ${whatLabel(incoming.items)}.`
     : (outcome?.title ?? status);
 
   return (
     <div
       className="flex min-h-svh flex-col"
-      // Images dropped anywhere on the page join the selection. Without this, a
-      // missed drop would open the file and lose this page's received images.
+      // Files dropped anywhere on the page join the selection. Without this, a
+      // missed drop would open the file and lose this page's received files.
       onDragLeave={(event) => {
         if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
           setDragging(false);
@@ -956,19 +1303,24 @@ export default function ShareApp() {
                 </IconBubble>
                 <div className="min-w-0 space-y-1">
                   <CardTitle>
-                    {incoming.fromLabel} wants to send you {imagesLabel(incoming.files.length)}
+                    {incoming.fromLabel} wants to send you {whatLabel(incoming.items)}
                   </CardTitle>
                   <CardDescription>
-                    {bytesLabel(incomingBytes)} in total. Nothing is sent until you accept.
+                    {bytesLabel(incoming.bytes)} in total. Nothing is sent until you accept.
                   </CardDescription>
                 </div>
               </div>
             </CardHeader>
             <CardFooter className="grid grid-cols-2 gap-2 sm:flex sm:justify-end">
-              <Button onClick={() => respond(false)} size="lg" type="button" variant="outline">
+              <Button
+                onClick={() => void respond(false)}
+                size="lg"
+                type="button"
+                variant="outline"
+              >
                 Decline
               </Button>
-              <Button onClick={() => respond(true)} size="lg" type="button">
+              <Button onClick={() => void respond(true)} size="lg" type="button">
                 <DownloadIcon />
                 Accept
               </Button>
@@ -992,8 +1344,8 @@ export default function ShareApp() {
                 <div className="min-w-0 space-y-1">
                   <CardTitle>
                     {active.direction === "send"
-                      ? `Sending ${imagesLabel(active.count)} to ${active.peerLabel}`
-                      : `Receiving ${imagesLabel(active.count)} from ${active.peerLabel}`}
+                      ? `Sending ${active.what} to ${active.peerLabel}`
+                      : `Receiving ${active.what} from ${active.peerLabel}`}
                   </CardTitle>
                   <CardDescription>{status || "Connecting…"}</CardDescription>
                 </div>
@@ -1015,63 +1367,56 @@ export default function ShareApp() {
           </Card>
         )}
 
-        {images.length > 0 && (
+        {received.length > 0 && (
           <Card className="sm:[--card-spacing:--spacing(6)]">
             <CardHeader>
               <CardTitle className="flex items-center gap-2">
                 Received
-                <Badge variant="secondary">{images.length}</Badge>
+                <Badge variant="secondary">{received.length}</Badge>
               </CardTitle>
-              <CardDescription>
-                Kept only in this page until you close it.
-                <span className="hidden pointer-coarse:inline">
-                  {" "}
-                  Touch and hold an image to save it to your photos.
-                </span>
-              </CardDescription>
+              <CardDescription>Kept only in this page until you close it.</CardDescription>
               <CardAction>
-                <Button onClick={clearImages} size="sm" type="button" variant="ghost">
+                <Button onClick={clearReceived} size="sm" type="button" variant="ghost">
                   <Trash2Icon />
                   Clear
                 </Button>
               </CardAction>
             </CardHeader>
             <CardContent>
-              <ul className="grid grid-cols-2 gap-3 sm:grid-cols-3">
-                {images.map((image, index) => (
-                  <li
-                    className="overflow-hidden rounded-lg border bg-card animate-in fade-in-0 zoom-in-95"
-                    key={image.url}
-                  >
-                    <div className="aspect-square bg-muted">
-                      {image.previewable ? (
-                        // A local in-memory Blob URL, never a remote image.
-                        // eslint-disable-next-line @next/next/no-img-element
-                        <img
-                          alt={`Received image ${index + 1}`}
-                          className="size-full object-cover"
-                          src={image.url}
-                        />
-                      ) : (
-                        <NoPreview type={image.type} />
-                      )}
-                    </div>
-                    <div className="flex items-center gap-2 py-1.5 pr-1.5 pl-3">
-                      <div className="min-w-0 flex-1 text-xs leading-tight">
-                        <p className="font-medium">{formatName(image.type)}</p>
-                        <p className="text-muted-foreground">{bytesLabel(image.size)}</p>
-                      </div>
-                      <Button
-                        aria-label={`Download image ${index + 1}`}
-                        onClick={() => download(image, index)}
-                        size="icon"
-                        title="Download"
-                        type="button"
-                        variant="ghost"
-                      >
-                        <DownloadIcon />
-                      </Button>
-                    </div>
+              <ul className="flex flex-col gap-2">
+                {received.map((item) => (
+                  <li className="animate-in fade-in-0 zoom-in-95" key={item.id}>
+                    {item.kind === "text" ? (
+                      <ReceivedTextCard item={item} />
+                    ) : (
+                      <Item className="flex-nowrap" size="sm" variant="outline">
+                        <ItemMedia className="size-10 overflow-hidden rounded-md bg-muted text-muted-foreground [&_svg]:size-5">
+                          <FileThumb
+                            name={item.file.name}
+                            previewUrl={item.previewUrl}
+                            type={item.file.type}
+                          />
+                        </ItemMedia>
+                        <ItemContent className="min-w-0">
+                          <ItemTitle className="block w-full truncate">{item.file.name}</ItemTitle>
+                          <ItemDescription className="text-xs">
+                            {bytesLabel(item.file.size)} · from {item.from}
+                          </ItemDescription>
+                        </ItemContent>
+                        <ItemActions>
+                          <Button
+                            aria-label={`Save ${item.file.name}`}
+                            onClick={() => save(item)}
+                            size="sm"
+                            type="button"
+                            variant="outline"
+                          >
+                            <DownloadIcon />
+                            Save
+                          </Button>
+                        </ItemActions>
+                      </Item>
+                    )}
                   </li>
                 ))}
               </ul>
@@ -1083,13 +1428,18 @@ export default function ShareApp() {
           <CardHeader>
             <CardTitle className="flex items-center gap-2">
               <StepNumber>1</StepNumber>
-              Choose images
+              Choose what to send
             </CardTitle>
             <CardDescription>
-              Up to {MAX_BATCH_FILES} JPEG, PNG, GIF, WebP, or HEIC images:{" "}
-              {bytesLabel(MAX_IMAGE_BYTES)} each, {bytesLabel(MAX_BATCH_BYTES)} in total.
+              {mode === "files"
+                ? `Any kind of file, any size, up to ${MAX_BATCH_ITEMS} at a time.`
+                : "Text arrives on the other device ready to copy, without asking first."}
+              <span className="hidden pointer-fine:inline">
+                {" "}
+                You can also paste anywhere on this page.
+              </span>
             </CardDescription>
-            {selected.length > 0 && !busy && (
+            {mode === "files" && selected.length > 0 && !busy && (
               <CardAction>
                 <Button onClick={() => setSelected([])} size="sm" type="button" variant="ghost">
                   Clear
@@ -1098,81 +1448,143 @@ export default function ShareApp() {
             )}
           </CardHeader>
           <CardContent>
-            {selected.length === 0 ? (
-              <label
-                className={cn(
-                  "flex cursor-pointer flex-col items-center justify-center gap-3 rounded-xl border-2 border-dashed border-input bg-muted/40 px-6 py-10 text-center transition-colors hover:border-primary/50 hover:bg-accent/60 has-focus-visible:border-ring has-focus-visible:ring-3 has-focus-visible:ring-ring/50",
-                  dragging && "border-primary bg-accent",
-                  busy && "pointer-events-none opacity-50",
-                )}
-              >
-                <input
-                  accept="image/*"
-                  className="sr-only"
-                  disabled={busy}
-                  multiple
-                  onChange={(event) => onFilesChosen(event, false)}
-                  type="file"
-                />
-                <IconBubble className="size-12 [&_svg]:size-6">
-                  <ImagePlusIcon />
-                </IconBubble>
-                <span className="space-y-0.5">
-                  <span className="block font-medium">Choose images</span>
-                  <span className="block text-sm text-muted-foreground pointer-coarse:hidden">
-                    or drop them here
-                  </span>
-                </span>
-              </label>
-            ) : (
-              <>
-                <ul
-                  className={cn(
-                    "grid grid-cols-3 gap-2 rounded-lg transition-shadow sm:grid-cols-5",
-                    dragging && "ring-2 ring-primary ring-offset-4 ring-offset-card",
-                  )}
-                >
-                  {selected.map((image) => (
-                    <li
-                      className="relative aspect-square overflow-hidden rounded-lg border bg-muted animate-in fade-in-0 zoom-in-95"
-                      key={image.id}
-                    >
-                      <SelectedThumb image={image} />
-                      {!busy && (
-                        <Button
-                          aria-label={`Remove ${image.file.name}`}
-                          className="absolute top-1 right-1 rounded-full shadow-sm"
-                          onClick={() => removeSelected(image.id)}
-                          size="icon-xs"
-                          type="button"
-                          variant="secondary"
-                        >
-                          <XIcon />
-                        </Button>
+            <Tabs onValueChange={(value) => setMode(value as Mode)} value={mode}>
+              <TabsList className="mb-2 w-full">
+                <TabsTrigger disabled={busy} value="files">
+                  <FilesIcon />
+                  Files
+                </TabsTrigger>
+                <TabsTrigger disabled={busy} value="text">
+                  <TypeIcon />
+                  Text
+                </TabsTrigger>
+              </TabsList>
+
+              <TabsContent value="files">
+                {selected.length === 0 ? (
+                  <label
+                    className={cn(
+                      "flex cursor-pointer flex-col items-center justify-center gap-3 rounded-xl border-2 border-dashed border-input bg-muted/40 px-6 py-10 text-center transition-colors hover:border-primary/50 hover:bg-accent/60 has-focus-visible:border-ring has-focus-visible:ring-3 has-focus-visible:ring-ring/50",
+                      dragging && "border-primary bg-accent",
+                      busy && "pointer-events-none opacity-50",
+                    )}
+                  >
+                    <input
+                      className="sr-only"
+                      disabled={busy}
+                      multiple
+                      onChange={onFilesChosen}
+                      type="file"
+                    />
+                    <IconBubble className="size-12 [&_svg]:size-6">
+                      <FilePlusIcon />
+                    </IconBubble>
+                    <span className="space-y-0.5">
+                      <span className="block font-medium">Choose files</span>
+                      <span className="block text-sm text-muted-foreground pointer-coarse:hidden">
+                        or drop them here
+                      </span>
+                    </span>
+                  </label>
+                ) : (
+                  <>
+                    <ul
+                      className={cn(
+                        "flex max-h-96 flex-col gap-2 overflow-y-auto rounded-lg transition-shadow",
+                        dragging && "ring-2 ring-primary ring-offset-4 ring-offset-card",
                       )}
-                    </li>
-                  ))}
-                  {selected.length < MAX_BATCH_FILES && !busy && (
-                    <li>
-                      <label className="flex aspect-square cursor-pointer flex-col items-center justify-center gap-1 rounded-lg border-2 border-dashed border-input text-xs font-medium text-muted-foreground transition-colors hover:border-primary/50 hover:text-primary has-focus-visible:border-ring has-focus-visible:ring-3 has-focus-visible:ring-ring/50">
-                        <input
-                          accept="image/*"
-                          className="sr-only"
-                          multiple
-                          onChange={(event) => onFilesChosen(event, true)}
-                          type="file"
-                        />
-                        <PlusIcon className="size-5" />
-                        Add
-                      </label>
-                    </li>
+                    >
+                      {selected.map(({ id, file }) => (
+                        <li className="animate-in fade-in-0 zoom-in-95" key={id}>
+                          <Item className="flex-nowrap" size="sm" variant="outline">
+                            <ItemMedia className="size-10 overflow-hidden rounded-md bg-muted text-muted-foreground [&_svg]:size-5">
+                              <LocalThumb file={file} />
+                            </ItemMedia>
+                            <ItemContent className="min-w-0">
+                              <ItemTitle className="block w-full truncate">{file.name}</ItemTitle>
+                              <ItemDescription className="text-xs">
+                                {bytesLabel(file.size)}
+                              </ItemDescription>
+                            </ItemContent>
+                            {!busy && (
+                              <ItemActions>
+                                <Button
+                                  aria-label={`Remove ${file.name}`}
+                                  onClick={() => removeSelected(id)}
+                                  size="icon-sm"
+                                  type="button"
+                                  variant="ghost"
+                                >
+                                  <XIcon />
+                                </Button>
+                              </ItemActions>
+                            )}
+                          </Item>
+                        </li>
+                      ))}
+                    </ul>
+                    <div className="mt-3 flex items-center justify-between gap-3">
+                      <p className="text-sm text-muted-foreground">
+                        {selectedLabel} · {bytesLabel(selectedBytes)}
+                      </p>
+                      {selected.length < MAX_BATCH_ITEMS && !busy && (
+                        <label
+                          className={cn(
+                            buttonVariants({ size: "sm", variant: "outline" }),
+                            "cursor-pointer has-focus-visible:border-ring has-focus-visible:ring-3 has-focus-visible:ring-ring/50",
+                          )}
+                        >
+                          <input
+                            className="sr-only"
+                            multiple
+                            onChange={onFilesChosen}
+                            type="file"
+                          />
+                          <PlusIcon />
+                          Add more
+                        </label>
+                      )}
+                    </div>
+                  </>
+                )}
+              </TabsContent>
+
+              <TabsContent className="flex flex-col gap-2" value="text">
+                <Textarea
+                  aria-invalid={textTooLong || undefined}
+                  aria-label="Text to send"
+                  className="max-h-72 min-h-32"
+                  disabled={busy}
+                  onChange={(event) => setText(event.target.value)}
+                  placeholder="Type or paste text, a link, a code…"
+                  value={text}
+                />
+                <div className="flex min-h-7 items-center gap-1.5">
+                  {canReadClipboard && (
+                    <Button
+                      disabled={busy}
+                      onClick={() => void pasteFromClipboard()}
+                      size="sm"
+                      type="button"
+                      variant="outline"
+                    >
+                      <ClipboardPasteIcon />
+                      Paste
+                    </Button>
                   )}
-                </ul>
-                <p className="mt-3 text-sm text-muted-foreground">
-                  {imagesLabel(selected.length)} · {bytesLabel(selectedBytes)}
-                </p>
-              </>
-            )}
+                  {text && !busy && (
+                    <Button onClick={() => setText("")} size="sm" type="button" variant="ghost">
+                      Clear
+                    </Button>
+                  )}
+                  {textTooLong && (
+                    <span className="ml-auto text-xs text-destructive tabular-nums">
+                      {bytesLabel(textBytes)} is over the {bytesLabel(MAX_TEXT_BYTES)} limit
+                    </span>
+                  )}
+                </div>
+              </TabsContent>
+            </Tabs>
           </CardContent>
         </Card>
 
@@ -1183,9 +1595,13 @@ export default function ShareApp() {
               Send to a device
             </CardTitle>
             <CardDescription>
-              {selected.length > 0
-                ? `Ready to send ${imagesLabel(selected.length)}, ${bytesLabel(selectedBytes)}.`
-                : "Choose images first, then pick where to send them."}
+              {payloadReady
+                ? mode === "files"
+                  ? `Ready to send ${selectedLabel}, ${bytesLabel(selectedBytes)}.`
+                  : "Ready to send the text."
+                : mode === "files"
+                  ? "Choose files first, then pick where to send them."
+                  : "Write or paste some text first, then pick where to send it."}
             </CardDescription>
           </CardHeader>
           <CardContent>
@@ -1210,7 +1626,7 @@ export default function ShareApp() {
                 {devices.map((device) => {
                   const DeviceIcon = DEVICE_ICONS[deviceKind(device.label)];
                   const canSend =
-                    connected && !busy && selected.length > 0 && device.status === "ready";
+                    connected && !busy && payloadReady && device.status === "ready";
                   return (
                     <Item key={device.clientId} role="listitem" variant="outline">
                       <ItemMedia className="size-10 rounded-lg bg-muted text-muted-foreground [&_svg]:size-5">
@@ -1250,9 +1666,9 @@ export default function ShareApp() {
         <footer className="mt-2 flex items-start gap-2.5 px-1 text-xs leading-relaxed text-muted-foreground">
           <LockKeyholeIcon className="mt-0.5 size-3.5 shrink-0" />
           <p>
-            Images go directly between your devices over an encrypted WebRTC connection. If
-            a direct connection isn&apos;t possible, a relay forwards the encrypted traffic.
-            Images are never uploaded to or stored on the server.
+            Files and text go directly between your devices over an encrypted WebRTC
+            connection. If a direct connection isn&apos;t possible, a relay forwards the
+            encrypted traffic. Nothing you send is uploaded to or stored on the server.
           </p>
         </footer>
       </main>
@@ -1261,9 +1677,9 @@ export default function ShareApp() {
         <div className="pointer-events-none fixed inset-0 z-40 flex items-center justify-center bg-background/70 p-6 backdrop-blur-sm animate-in fade-in-0">
           <div className="flex flex-col items-center gap-3 rounded-2xl border-2 border-dashed border-primary bg-card px-10 py-8 text-center shadow-xl">
             <IconBubble className="size-12 [&_svg]:size-6">
-              <ImagePlusIcon />
+              <FilePlusIcon />
             </IconBubble>
-            <p className="font-medium">Drop images to add them</p>
+            <p className="font-medium">Drop files to add them</p>
           </div>
         </div>
       )}
@@ -1279,9 +1695,117 @@ const DEVICE_ICONS = {
   computer: LaptopIcon,
 } as const;
 
-/** "image/jpeg" → "JPEG". */
-function formatName(type: ImageType) {
-  return (type.split("/")[1] ?? "image").toUpperCase();
+/** An icon for a file, from its MIME type or, failing that, its extension. */
+function fileIcon(type: string, name: string) {
+  const extension = name.includes(".") ? name.split(".").pop()!.toLowerCase() : "";
+  if (type.startsWith("image/")) return FileImageIcon;
+  if (type.startsWith("video/")) return FileVideoCameraIcon;
+  if (type.startsWith("audio/")) return FileMusicIcon;
+  if (
+    /zip|compressed|tar|rar|7z/.test(type) ||
+    ["zip", "gz", "tgz", "tar", "rar", "7z", "xz", "bz2"].includes(extension)
+  ) {
+    return FileArchiveIcon;
+  }
+  if (type.startsWith("text/") || type === "application/pdf" || /document|msword/.test(type)) {
+    return FileTextIcon;
+  }
+  return FileIcon;
+}
+
+/** A thumbnail for raster images, otherwise an icon for the kind of file. */
+function FileThumb({ name, type, previewUrl }: { name: string; type: string; previewUrl?: string }) {
+  const [broken, setBroken] = useState(false);
+  if (previewUrl && !broken) {
+    // A local Blob URL, never a remote image.
+    // eslint-disable-next-line @next/next/no-img-element
+    return (
+      <img
+        alt=""
+        className="size-full object-cover"
+        onError={() => setBroken(true)}
+        src={previewUrl}
+      />
+    );
+  }
+  const Icon = fileIcon(type, name);
+  return <Icon />;
+}
+
+/** FileThumb for a file chosen on this device. */
+function LocalThumb({ file }: { file: File }) {
+  const previewable = PREVIEW_TYPES.has(file.type);
+  const [url, setUrl] = useState<string>();
+
+  useEffect(() => {
+    if (!previewable) return;
+    const objectUrl = URL.createObjectURL(file);
+    setUrl(objectUrl);
+    return () => URL.revokeObjectURL(objectUrl);
+  }, [file, previewable]);
+
+  return <FileThumb name={file.name} previewUrl={url} type={file.type} />;
+}
+
+function ReceivedTextCard({ item }: { item: ReceivedText }) {
+  const link = singleLink(item.text);
+  return (
+    <div className="overflow-hidden rounded-lg border">
+      <p className="max-h-60 overflow-y-auto px-3 py-2.5 text-sm whitespace-pre-wrap wrap-anywhere">
+        {item.text}
+      </p>
+      <div className="flex items-center gap-1.5 border-t bg-muted/40 py-1.5 pr-1.5 pl-3">
+        <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground">
+          Text from {item.from}
+        </span>
+        {link && (
+          <Button asChild size="sm" variant="ghost">
+            <a href={link} rel="noopener noreferrer" target="_blank">
+              <ExternalLinkIcon />
+              Open
+            </a>
+          </Button>
+        )}
+        <CopyButton text={item.text} />
+      </div>
+    </div>
+  );
+}
+
+/** Copies with the Clipboard API, or the older execCommand where that's refused. */
+function CopyButton({ text }: { text: string }) {
+  const [copied, setCopied] = useState(false);
+
+  useEffect(() => {
+    if (!copied) return;
+    const timer = window.setTimeout(() => setCopied(false), 1_500);
+    return () => window.clearTimeout(timer);
+  }, [copied]);
+
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch {
+      const area = document.createElement("textarea");
+      area.value = text;
+      area.setAttribute("readonly", "");
+      area.style.position = "fixed";
+      area.style.opacity = "0";
+      document.body.append(area);
+      area.select();
+      const ok = document.execCommand("copy");
+      area.remove();
+      if (!ok) return;
+    }
+    setCopied(true);
+  };
+
+  return (
+    <Button onClick={() => void copy()} size="sm" type="button">
+      {copied ? <CheckIcon /> : <CopyIcon />}
+      {copied ? "Copied" : "Copy"}
+    </Button>
+  );
 }
 
 function IconBubble({ className, children }: { className?: string; children: React.ReactNode }) {
@@ -1357,32 +1881,4 @@ function AccountMenu({ email, selfLabel }: { email: string; selfLabel: string })
       </DropdownMenuContent>
     </DropdownMenu>
   );
-}
-
-function NoPreview({ type }: { type: ImageType }) {
-  return (
-    <div className="flex size-full flex-col items-center justify-center gap-1.5 p-2 text-center text-xs text-muted-foreground">
-      <FileImageIcon className="size-7" />
-      No preview for {formatName(type)}
-    </div>
-  );
-}
-
-/** A thumbnail of an image chosen for sending, read from the local file. */
-function SelectedThumb({ image }: { image: SelectedImage }) {
-  const previewable = PREVIEWABLE_TYPES.includes(image.type);
-  const [url, setUrl] = useState<string>();
-
-  useEffect(() => {
-    if (!previewable) return;
-    const objectUrl = URL.createObjectURL(image.file);
-    setUrl(objectUrl);
-    return () => URL.revokeObjectURL(objectUrl);
-  }, [image.file, previewable]);
-
-  if (!previewable) return <NoPreview type={image.type} />;
-  if (!url) return null;
-  // A local Blob URL for a file the user picked, never a remote image.
-  // eslint-disable-next-line @next/next/no-img-element
-  return <img alt={image.file.name} className="size-full object-cover" src={url} />;
 }
