@@ -1,5 +1,5 @@
 {
-  "name": "@imageshare/signaling",
+  "name": "@share/signaling",
   "version": "0.1.0",
   "private": true,
   "type": "module",
@@ -8,8 +8,8 @@
     "start": "tsx src/server.ts"
   },
   "dependencies": {
-    "@imageshare/auth": "*",
-    "@imageshare/protocol": "*",
+    "@share/auth": "*",
+    "@share/protocol": "*",
     "ws": "^8.23.1"
   },
   "devDependencies": {

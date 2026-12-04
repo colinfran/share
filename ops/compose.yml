@@ -1,4 +1,4 @@
-name: imageshare
+name: share
 
 # HTTPS is handled by the host's Caddy (/etc/caddy/Caddyfile, see ops/Caddyfile),
 # so web and signaling are published on loopback only.
@@ -7,6 +7,11 @@ services:
     image: mongo:8
     command: ["mongod", "--replSet", "rs0", "--bind_ip_all"]
     restart: unless-stopped
+    # Loopback only, so `npm run dev` on this machine uses the same database.
+    # Connect from the host with ?directConnection=true: the replica set member
+    # is named mongo:27017, which only resolves inside the Docker network.
+    ports:
+      - "127.0.0.1:27017:27017"
     volumes:
       - mongo_data:/data/db
     healthcheck:
@@ -25,11 +30,11 @@ services:
     build:
       context: ..
       dockerfile: Dockerfile
-    command: ["npm", "run", "start", "-w", "@imageshare/web"]
+    command: ["npm", "run", "start", "-w", "@share/web"]
     env_file: ../.env.production
     environment:
       MONGODB_URI: mongodb://mongo:27017/?replicaSet=rs0
-      MONGODB_DB: imageshare
+      MONGODB_DB: share
     depends_on:
       mongo:
         condition: service_healthy
@@ -41,11 +46,11 @@ services:
     build:
       context: ..
       dockerfile: Dockerfile
-    command: ["npm", "run", "start", "-w", "@imageshare/signaling"]
+    command: ["npm", "run", "start", "-w", "@share/signaling"]
     env_file: ../.env.production
     environment:
       MONGODB_URI: mongodb://mongo:27017/?replicaSet=rs0
-      MONGODB_DB: imageshare
+      MONGODB_DB: share
       SIGNALING_PORT: 3001
     depends_on:
       mongo:

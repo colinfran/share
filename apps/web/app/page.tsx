@@ -1,5 +1,5 @@
-import ImageShare from "@/components/image-share";
+import ShareApp from "@/components/share-app";
 
 export default function Home() {
-  return <ImageShare />;
+  return <ShareApp />;
 }

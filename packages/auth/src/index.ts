@@ -72,7 +72,7 @@ function createAuth() {
   // Filled in once the instance below exists, before any sign-in can happen.
   let users: { findUserById(id: string): Promise<{ email: string } | null> } | undefined;
   const auth = betterAuth({
-    appName: "ImageShare",
+    appName: "Share",
     baseURL: appOrigin,
     secret: authSecret,
     database: mongodbAdapter(database, { client }),
@@ -84,9 +84,9 @@ function createAuth() {
         sendMagicLink: async ({ email, url }) => {
           await deliverSignInEmail({
             to: email,
-            subject: "Your ImageShare sign-in link",
-            text: `Sign in to ImageShare: ${url}\n\nThis link expires in 5 minutes and can only be used once.`,
-            html: `<p>Use this link to sign in to ImageShare:</p><p><a href="${escapeHtml(url)}">Sign in</a></p><p>This link expires in 5 minutes and can only be used once.</p>`,
+            subject: "Your Share sign-in link",
+            text: `Sign in to Share: ${url}\n\nThis link expires in 5 minutes and can only be used once.`,
+            html: `<p>Use this link to sign in to Share:</p><p><a href="${escapeHtml(url)}">Sign in</a></p><p>This link expires in 5 minutes and can only be used once.</p>`,
           });
         },
       }),
@@ -102,9 +102,9 @@ function createAuth() {
           }
           await deliverSignInEmail({
             to: email,
-            subject: `${otp} is your ImageShare sign-in code`,
-            text: `Your ImageShare sign-in code is ${otp}\n\nEnter it in the ImageShare app. It expires in 5 minutes and can only be used once.`,
-            html: `<p>Your ImageShare sign-in code is:</p><p style="font-size:28px;font-weight:700;letter-spacing:6px">${escapeHtml(otp)}</p><p>Enter it in the ImageShare app. It expires in 5 minutes and can only be used once.</p>`,
+            subject: `${otp} is your Share sign-in code`,
+            text: `Your Share sign-in code is ${otp}\n\nEnter it in the Share app. It expires in 5 minutes and can only be used once.`,
+            html: `<p>Your Share sign-in code is:</p><p style="font-size:28px;font-weight:700;letter-spacing:6px">${escapeHtml(otp)}</p><p>Enter it in the Share app. It expires in 5 minutes and can only be used once.</p>`,
           });
         },
       }),

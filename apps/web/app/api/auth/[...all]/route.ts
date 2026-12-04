@@ -1,4 +1,4 @@
-import { getAuth } from "@imageshare/auth";
+import { getAuth } from "@share/auth";
 import { toNextJsHandler } from "better-auth/next-js";
 
 export const runtime = "nodejs";

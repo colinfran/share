@@ -1,5 +1,5 @@
 {
-  "name": "imageshare",
+  "name": "share",
   "private": true,
   "workspaces": [
     "apps/web",
@@ -9,9 +9,9 @@
   ],
   "scripts": {
     "dev": "dotenv -e .env.local -- concurrently -k -n web,signal -c cyan,magenta \"npm:dev:web\" \"npm:dev:signal\"",
-    "dev:web": "dotenv -e .env.local -- npm run dev -w @imageshare/web",
-    "dev:signal": "dotenv -e .env.local -- npm run dev -w @imageshare/signaling",
-    "build": "npm run typecheck && npm test && npm run build -w @imageshare/web",
+    "dev:web": "dotenv -e .env.local -- npm run dev -w @share/web",
+    "dev:signal": "dotenv -e .env.local -- npm run dev -w @share/signaling",
+    "build": "npm run typecheck && npm test && npm run build -w @share/web",
     "typecheck": "tsc --noEmit -p apps/signaling/tsconfig.json && tsc --noEmit -p packages/protocol/tsconfig.json && tsc --noEmit -p packages/auth/tsconfig.json && tsc --noEmit -p apps/web/tsconfig.json",
     "test": "tsx --test packages/protocol/src/index.test.ts"
   },

@@ -1,27 +1,34 @@
 import type { Metadata, Viewport } from "next";
-import "./styles.css";
+import { Geist } from "next/font/google";
+import "./globals.css";
+
+const geist = Geist({ subsets: ["latin"], variable: "--font-sans" });
 
 export const metadata: Metadata = {
-  title: "ImageShare",
+  title: "Share",
   description: "Send images directly between your own devices.",
-  applicationName: "ImageShare",
+  applicationName: "Share",
   // Lets iOS run the page full-screen when it is added to the home screen.
   appleWebApp: {
     capable: true,
-    title: "ImageShare",
+    title: "Share",
     statusBarStyle: "default",
   },
 };
 
 export const viewport: Viewport = {
-  themeColor: "#f2f5f1",
+  // Matches --background in globals.css for each color scheme.
+  themeColor: [
+    { media: "(prefers-color-scheme: light)", color: "#f4f8f6" },
+    { media: "(prefers-color-scheme: dark)", color: "#090f0c" },
+  ],
 };
 
 export default function RootLayout({
   children,
 }: Readonly<{ children: React.ReactNode }>) {
   return (
-    <html lang="en">
+    <html lang="en" className={geist.variable}>
       <body>{children}</body>
     </html>
   );

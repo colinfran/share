@@ -1,11 +1,11 @@
 import { createHmac, randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { getAuth } from "@imageshare/auth";
+import { getAuth } from "@share/auth";
 import {
   MAX_BATCH_BYTES,
   validateImageBatch,
   type OfferedImage,
-} from "@imageshare/protocol";
+} from "@share/protocol";
 import { WebSocket, WebSocketServer } from "ws";
 
 const port = Number(process.env.SIGNALING_PORT ?? 3001);

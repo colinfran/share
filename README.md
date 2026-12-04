@@ -1,6 +1,6 @@
-# ImageShare
+# Share
 
-ImageShare sends images between your own devices: your phone and your
+Share sends images between your own devices: your phone and your
 computer, for example. Sign in on both, choose images on one, and accept them
 on the other. The two browsers negotiate a WebRTC data channel, so the web app
 and signaling service never receive image bytes. If a direct peer connection is
@@ -19,7 +19,7 @@ Screen** (Safari's Share menu on iPhone, or the browser menu on Android).
 - **Devices.** Every signed-in tab or installed app is a device. Each one lists
   your other devices and can both send and receive.
 - **Sending.** Choose up to 10 images, then pick a device. A device can only
-  receive while ImageShare is open in the foreground there, because someone has
+  receive while Share is open in the foreground there, because someone has
   to accept the transfer. Keep the sending page open until it finishes.
 - **Receiving.** Accept or decline the request. The receiver checks each image's
   format and SHA-256 hash before showing it, and keeps it only in page memory
@@ -38,7 +38,9 @@ Screen** (Safari's Share menu on iPhone, or the browser menu on Android).
 
 ## Local development
 
-Use Node.js 22 or newer and a MongoDB replica set. Copy `.env.example` to
+Use Node.js 22 or newer. There is no separate dev database: `npm run dev` uses
+the production MongoDB from `ops/compose.yml`, which is published on
+`127.0.0.1:27017` for this machine only, so start that stack first. Copy `.env.example` to
 `.env.local`, set `AUTH_ALLOWED_EMAILS` to the account email(s) permitted to
 sign in, configure the database, Better Auth secret, public app URL, TURN
 settings, and Franceschini Email API key, then install dependencies:
@@ -72,5 +74,5 @@ encrypted WebRTC packets.
 ## Home-server deployment
 
 See `ops/README.md` for the Docker Compose setup, DNS/TLS, router port
-forwarding, MongoDB persistence, and the CGNAT limitation. Keep MongoDB private
-to the Docker network. Never commit `.env.local` or production secrets.
+forwarding, MongoDB persistence, and the CGNAT limitation. Keep MongoDB off
+public interfaces (loopback only). Never commit `.env.local` or production secrets.

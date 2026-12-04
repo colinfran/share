@@ -8,7 +8,7 @@ coturn through a standard HTTP-only tunnel.
 ## Required network setup
 
 1. Give the server a reserved LAN address.
-2. Create public DNS records for `imageshare.colinfran.com` and
+2. Create public DNS records for `share.colinfran.com` and
    `turn.colinfran.com`, both pointing to the home's public IP. Configure
    dynamic DNS if that IP changes.
 3. Forward TCP ports 80 and 443 to the host for Caddy/HTTPS. That is the only
@@ -34,8 +34,8 @@ from the example, then set the values for your host:
 cp .env.example .env.production
 ```
 
-- `APP_ORIGIN=https://imageshare.colinfran.com`
-- `APP_DOMAIN=imageshare.colinfran.com`
+- `APP_ORIGIN=https://share.colinfran.com`
+- `APP_DOMAIN=share.colinfran.com`
 - `MONGODB_URI=mongodb://mongo:27017/?replicaSet=rs0`
 - `USESEND_BASE_URL=https://franceschini.email`
 - `USESEND_API_KEY` and a verified `AUTH_EMAIL_FROM`
@@ -98,7 +98,7 @@ for the name never reach it):
 
 ```caddyfile
 turn.colinfran.com {
-	respond "ImageShare TURN relay" 200
+	respond "Share TURN relay" 200
 }
 ```
 
@@ -109,9 +109,9 @@ issued only to signed-in users and expire after an hour.
 
 ## Privacy and operations
 
-Keep MongoDB on the private Docker network and the signaling and Next.js
-services bound to loopback, reachable only through Caddy. Do not expose port
-27017. Configure router and host firewalls to allow
+Keep MongoDB, signaling, and Next.js bound to loopback; the web services are
+reachable only through Caddy, and MongoDB only from this machine (for
+`npm run dev`). Never publish port 27017 on a public interface. Configure router and host firewalls to allow
 only ports 80 and 443 (plus 3478 if you chose to forward it). Do not enable HTTP request-body logging,
 WebSocket frame logging, packet capture, or TURN verbose payload diagnostics.
 There is no image upload endpoint; only peer-to-peer WebRTC packets reach coturn.

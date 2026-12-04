@@ -11,4 +11,4 @@ COPY . .
 RUN npm run build
 
 EXPOSE 3000 3001
-CMD ["npm", "run", "start", "-w", "@imageshare/web"]
+CMD ["npm", "run", "start", "-w", "@share/web"]

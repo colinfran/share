@@ -2,7 +2,29 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  ArrowDownIcon,
+  ArrowUpIcon,
+  CircleAlertIcon,
+  CircleCheckIcon,
+  DownloadIcon,
+  FileImageIcon,
+  ImagePlusIcon,
+  InfoIcon,
+  LaptopIcon,
+  LockKeyholeIcon,
+  LogOutIcon,
+  MonitorSmartphoneIcon,
+  PlusIcon,
+  SendIcon,
+  ShieldAlertIcon,
+  SmartphoneIcon,
+  TabletIcon,
+  Trash2Icon,
+  XIcon,
+} from "lucide-react";
+import {
   CHUNK_BYTES,
+  MAX_BATCH_BYTES,
   MAX_BATCH_FILES,
   MAX_BUFFERED_BYTES,
   MAX_IMAGE_BYTES,
@@ -13,12 +35,56 @@ import {
   type DataChannelMessage,
   type ImageType,
   type OfferedImage,
-} from "@imageshare/protocol";
+} from "@share/protocol";
+import { AppLogo } from "@/components/app-logo";
+import { CenteredPage } from "@/components/centered-page";
+import { SignIn } from "@/components/sign-in";
+import { Alert, AlertAction, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { Avatar, AvatarFallback } from "@/components/ui/avatar";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import {
+  Card,
+  CardAction,
+  CardContent,
+  CardDescription,
+  CardFooter,
+  CardHeader,
+  CardTitle,
+} from "@/components/ui/card";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
+import {
+  Empty,
+  EmptyDescription,
+  EmptyHeader,
+  EmptyMedia,
+  EmptyTitle,
+} from "@/components/ui/empty";
+import {
+  Item,
+  ItemActions,
+  ItemContent,
+  ItemDescription,
+  ItemGroup,
+  ItemMedia,
+  ItemTitle,
+} from "@/components/ui/item";
+import { Progress } from "@/components/ui/progress";
+import { Spinner } from "@/components/ui/spinner";
 import { authClient } from "@/lib/auth-client";
+import { deviceKind, deviceLabel } from "@/lib/device";
+import { cn } from "@/lib/utils";
 
 type DeviceStatus = "ready" | "busy" | "away";
 type Device = { clientId: string; label: string; status: DeviceStatus };
-type SelectedImage = { file: File; type: ImageType; size: number };
+type SelectedImage = { id: string; file: File; type: ImageType; size: number };
 type Incoming = { transferId: string; fromLabel: string; files: OfferedImage[] };
 /** The one transfer this tab is part of, if any. */
 type Transfer =
@@ -32,6 +98,10 @@ type Transfer =
     }
   | { id: string; direction: "receive"; peerLabel: string; files: OfferedImage[] };
 type ReceivedImage = { url: string; type: ImageType; size: number; previewable: boolean };
+/** What the transfer card shows while a transfer is under way. */
+type Active = { direction: "send" | "receive"; peerLabel: string; count: number; bytes: number };
+/** How the last transfer ended, shown until dismissed or the next one starts. */
+type Outcome = { tone: "success" | "info"; title: string; description?: string };
 type CurrentFile = {
   index: number;
   size: number;
@@ -43,9 +113,15 @@ type CurrentFile = {
 type AckWaiter = { index: number; resolve: () => void; reject: (reason: Error) => void };
 
 const DEVICE_STATUS_TEXT: Record<DeviceStatus, string> = {
-  ready: "Ready",
+  ready: "Ready to receive",
   busy: "Busy with another transfer",
-  away: "In the background. Open ImageShare there to send to it.",
+  away: "In the background. Open Share there to send to it.",
+};
+
+const DEVICE_STATUS_DOT: Record<DeviceStatus, string> = {
+  ready: "bg-primary",
+  busy: "bg-amber-500",
+  away: "bg-muted-foreground/40",
 };
 
 const CANCEL_REASONS: Record<string, string> = {
@@ -82,43 +158,6 @@ function hex(bytes: ArrayBuffer) {
   ).join("");
 }
 
-/** Running from the home screen rather than in a browser tab. */
-function isStandalone() {
-  return (
-    window.matchMedia("(display-mode: standalone)").matches ||
-    (navigator as Navigator & { standalone?: boolean }).standalone === true
-  );
-}
-
-function deviceLabel() {
-  const ua = navigator.userAgent;
-  const browser = /Edg(A|iOS)?\//.test(ua)
-    ? "Edge"
-    : /Firefox\/|FxiOS\//.test(ua)
-      ? "Firefox"
-      : /Chrome\/|CriOS\//.test(ua)
-        ? "Chrome"
-        : /Safari\//.test(ua)
-          ? "Safari"
-          : "Browser";
-  const os = /iPhone/.test(ua)
-    ? "iPhone"
-    : /iPad/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1)
-      ? "iPad"
-      : /Android/.test(ua)
-        ? "Android"
-        : /Macintosh|Mac OS X/.test(ua)
-          ? "Mac"
-          : /Windows/.test(ua)
-            ? "Windows"
-            : /CrOS/.test(ua)
-              ? "ChromeOS"
-              : /Linux/.test(ua)
-                ? "Linux"
-                : "this device";
-  return isStandalone() ? `ImageShare app on ${os}` : `${browser} on ${os}`;
-}
-
 /** Resolves once the channel's send buffer drains below its low threshold. */
 function drained(channel: RTCDataChannel) {
   return new Promise<void>((resolve, reject) => {
@@ -139,29 +178,30 @@ function drained(channel: RTCDataChannel) {
   });
 }
 
-export default function ImageShare() {
+export default function ShareApp() {
   const session = authClient.useSession();
   const userId = session.data?.user.id;
+  // While signed out, better-auth marks the session pending again every time
+  // it re-checks it, which it does whenever the app returns to the foreground
+  // (say, from Mail with a sign-in code). Only the first check may show the
+  // loading screen: replacing the sign-in form would lose the code step.
+  const [sessionChecked, setSessionChecked] = useState(false);
+  if (!sessionChecked && !session.isPending) setSessionChecked(true);
 
-  // Sign-in
-  const [standalone, setStandalone] = useState(false);
-  const [preferCode, setPreferCode] = useState(false);
-  const [email, setEmail] = useState("");
-  const [code, setCode] = useState("");
-  const [codeSent, setCodeSent] = useState(false);
-  const [submitting, setSubmitting] = useState(false);
-  const [notice, setNotice] = useState("");
-
-  // Sharing
   const [error, setError] = useState("");
+  /** What the current transfer is doing, in words. */
   const [status, setStatus] = useState("");
+  /** Percent of the current transfer's bytes sent, once sending starts. */
+  const [progress, setProgress] = useState<number>();
+  const [outcome, setOutcome] = useState<Outcome>();
   const [connected, setConnected] = useState(false);
   const [selfLabel, setSelfLabel] = useState("");
   const [devices, setDevices] = useState<Device[]>([]);
   const [selected, setSelected] = useState<SelectedImage[]>([]);
   const [incoming, setIncoming] = useState<Incoming>();
-  const [active, setActive] = useState<{ direction: "send" | "receive" }>();
+  const [active, setActive] = useState<Active>();
   const [images, setImages] = useState<ReceivedImage[]>([]);
+  const [dragging, setDragging] = useState(false);
 
   const socketRef = useRef<WebSocket | undefined>(undefined);
   const peerRef = useRef<RTCPeerConnection | undefined>(undefined);
@@ -173,16 +213,10 @@ export default function ImageShare() {
   const dataQueueRef = useRef(Promise.resolve());
   const ackRef = useRef<AckWaiter | undefined>(undefined);
   const imageUrlsRef = useRef<string[]>([]);
-  const fileInputRef = useRef<HTMLInputElement>(null);
 
-  const codeMode = standalone || preferCode;
   const signalingHTTPOrigin =
     process.env.NEXT_PUBLIC_SIGNALING_HTTP_URL ??
     (typeof window === "undefined" ? "" : window.location.origin);
-
-  useEffect(() => {
-    setStandalone(isStandalone());
-  }, []);
 
   const send = useCallback((message: Record<string, unknown>) => {
     const socket = socketRef.current;
@@ -204,12 +238,14 @@ export default function ImageShare() {
 
   /** Forgets the current transfer on this side. */
   const endTransfer = useCallback(
-    (message: string) => {
+    (result?: Outcome) => {
       transferRef.current = undefined;
       disposePeer();
       setIncoming(undefined);
       setActive(undefined);
-      setStatus(message);
+      setStatus("");
+      setProgress(undefined);
+      setOutcome(result);
     },
     [disposePeer],
   );
@@ -222,7 +258,7 @@ export default function ImageShare() {
       }
       setError(reason instanceof Error ? reason.message : "The transfer failed.");
       send({ type: "transfer.cancel", transferId });
-      endTransfer("Transfer stopped.");
+      endTransfer();
     },
     [endTransfer, send],
   );
@@ -406,6 +442,7 @@ export default function ImageShare() {
         setStatus(
           `Sending ${bytesLabel(sent)} of ${bytesLabel(totalBytes)}… Keep this page open.`,
         );
+        setProgress(totalBytes > 0 ? (sent / totalBytes) * 100 : 0);
         send({ type: "transfer.progress", transferId, bytesTransferred: sent, totalBytes });
       };
 
@@ -450,7 +487,7 @@ export default function ImageShare() {
   const startOffer = useCallback(
     async (transferId: string) => {
       const peer = await createPeer(transferId);
-      const channel = peer.createDataChannel("imageshare-images", { ordered: true });
+      const channel = peer.createDataChannel("share-images", { ordered: true });
       channel.binaryType = "arraybuffer";
       channel.bufferedAmountLowThreshold = MAX_BUFFERED_BYTES / 4;
       channelRef.current = channel;
@@ -491,8 +528,8 @@ export default function ImageShare() {
           setConnected(false);
           setDevices([]);
           if (transfer) {
-            setError("Lost the connection to ImageShare.");
-            endTransfer("Transfer stopped.");
+            setError("Lost the connection to Share. The transfer stopped.");
+            endTransfer();
           }
           return;
         case "presence.snapshot":
@@ -511,9 +548,16 @@ export default function ImageShare() {
           transferRef.current = { id: transferId, direction: "receive", peerLabel: fromLabel, files };
           receivedCountRef.current = 0;
           setError("");
+          setOutcome(undefined);
           setIncoming({ transferId, fromLabel, files });
-          setActive({ direction: "receive" });
+          setActive({
+            direction: "receive",
+            peerLabel: fromLabel,
+            count: files.length,
+            bytes: files.reduce((sum, file) => sum + file.size, 0),
+          });
           setStatus("");
+          setProgress(undefined);
           return;
         }
         case "transfer.requested":
@@ -562,31 +606,41 @@ export default function ImageShare() {
         }
         case "transfer.progress":
           if (current?.direction === "receive") {
-            setStatus(
-              `Receiving ${bytesLabel(Number(message.bytesTransferred) || 0)} of ${bytesLabel(Number(message.totalBytes) || 0)}…`,
-            );
+            const done = Number(message.bytesTransferred) || 0;
+            const total = Number(message.totalBytes) || 0;
+            setStatus(`Receiving ${bytesLabel(done)} of ${bytesLabel(total)}…`);
+            setProgress(total > 0 ? Math.min(100, (done / total) * 100) : undefined);
           }
           return;
         case "transfer.complete":
           if (current?.direction === "send") {
             setSelected([]);
-            if (fileInputRef.current) fileInputRef.current.value = "";
-            endTransfer(
-              `Sent ${imagesLabel(current.images.length)} to ${current.peerLabel}. Every file was verified on arrival.`,
-            );
+            endTransfer({
+              tone: "success",
+              title: `Sent ${imagesLabel(current.images.length)} to ${current.peerLabel}`,
+              description: "Every file was verified on arrival.",
+            });
           } else if (current) {
-            endTransfer(`Received ${imagesLabel(current.files.length)} from ${current.peerLabel}.`);
+            endTransfer({
+              tone: "success",
+              title: `Received ${imagesLabel(current.files.length)} from ${current.peerLabel}`,
+              description:
+                "Every file was verified. Save the ones you want before closing this page.",
+            });
           }
           return;
         case "transfer.cancelled":
           if (current) {
-            endTransfer(CANCEL_REASONS[String(message.reason)] ?? CANCEL_REASONS.cancelled!);
+            endTransfer({
+              tone: "info",
+              title: CANCEL_REASONS[String(message.reason)] ?? CANCEL_REASONS.cancelled!,
+            });
           }
           return;
         case "error":
           setError(String(message.message ?? "Signaling error."));
           // A refused request never gets a transfer.requested acknowledgement.
-          if (transfer?.direction === "send" && !transfer.requested) endTransfer("");
+          if (transfer?.direction === "send" && !transfer.requested) endTransfer();
           return;
       }
     },
@@ -681,6 +735,9 @@ export default function ImageShare() {
       setImages([]);
       setIncoming(undefined);
       setActive(undefined);
+      setStatus("");
+      setProgress(undefined);
+      setOutcome(undefined);
       setConnected(false);
       setDevices([]);
     };
@@ -688,74 +745,43 @@ export default function ImageShare() {
 
   // ---- Actions -------------------------------------------------------------
 
-  const requestSignIn = async (event: React.FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
+  /** Checks newly chosen images and adds them to (or replaces) the selection. */
+  const pickFiles = async (files: File[], append: boolean) => {
+    if (transferRef.current || files.length === 0) return;
     setError("");
-    setNotice("");
-    setSubmitting(true);
-    try {
-      if (codeMode) {
-        const result = await authClient.emailOtp.sendVerificationOtp({
-          email,
-          type: "sign-in",
-        });
-        if (result.error) {
-          setError(result.error.message ?? "Could not send a sign-in code.");
-          return;
-        }
-        setCode("");
-        setCodeSent(true);
-        setNotice(`We emailed a 6-digit code to ${email}. It expires in 5 minutes.`);
-      } else {
-        const result = await authClient.signIn.magicLink({ email, callbackURL: "/" });
-        if (result.error) {
-          setError(result.error.message ?? "Could not send a sign-in link.");
-          return;
-        }
-        setNotice("Check your email for a sign-in link. Open it in this browser.");
-      }
-    } finally {
-      setSubmitting(false);
-    }
-  };
-
-  const verifyCode = async (event: React.FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    setError("");
-    setSubmitting(true);
-    try {
-      const result = await authClient.signIn.emailOtp({ email, otp: code.trim() });
-      if (result.error) {
-        setError(result.error.message ?? "That code didn't work. Check it and try again.");
-      }
-    } finally {
-      setSubmitting(false);
-    }
-  };
-
-  const chooseImages = async (event: React.ChangeEvent<HTMLInputElement>) => {
-    const input = event.currentTarget;
-    const files = Array.from(input.files ?? []);
-    setError("");
-    setSelected([]);
-    if (files.length === 0) return;
     const chosen: SelectedImage[] = [];
     for (const file of files) {
       const type = sniffImageType(new Uint8Array(await file.slice(0, 16).arrayBuffer()));
       if (!type) {
         setError(`${file.name} isn't a JPEG, PNG, GIF, WebP, or HEIC image.`);
-        input.value = "";
         return;
       }
-      chosen.push({ file, type, size: file.size });
+      chosen.push({ id: crypto.randomUUID(), file, type, size: file.size });
     }
-    const invalid = validateImageBatch(chosen.map(({ size, type }) => ({ size, type })));
+    const batch = append ? [...selected, ...chosen] : chosen;
+    const invalid = validateImageBatch(batch.map(({ size, type }) => ({ size, type })));
     if (invalid) {
       setError(invalid);
-      input.value = "";
       return;
     }
-    setSelected(chosen);
+    setSelected(batch);
+  };
+
+  const onFilesChosen = (event: React.ChangeEvent<HTMLInputElement>, append: boolean) => {
+    const files = Array.from(event.currentTarget.files ?? []);
+    // Clear the input so choosing the same files again still fires a change.
+    event.currentTarget.value = "";
+    void pickFiles(files, append);
+  };
+
+  const onDrop = (event: React.DragEvent<HTMLElement>) => {
+    event.preventDefault();
+    setDragging(false);
+    void pickFiles(Array.from(event.dataTransfer.files), selected.length > 0);
+  };
+
+  const removeSelected = (id: string) => {
+    setSelected((previous) => previous.filter((image) => image.id !== id));
   };
 
   const sendTo = (device: Device) => {
@@ -769,8 +795,15 @@ export default function ImageShare() {
       requested: false,
     };
     setError("");
-    setActive({ direction: "send" });
-    setStatus(`Asking ${device.label}…`);
+    setOutcome(undefined);
+    setActive({
+      direction: "send",
+      peerLabel: device.label,
+      count: selected.length,
+      bytes: selected.reduce((sum, image) => sum + image.size, 0),
+    });
+    setStatus(`Asking ${device.label} to accept…`);
+    setProgress(undefined);
     send({
       type: "transfer.request",
       transferId,
@@ -785,21 +818,21 @@ export default function ImageShare() {
     send({ type: accept ? "transfer.accept" : "transfer.reject", transferId: transfer.id });
     setIncoming(undefined);
     if (accept) setStatus("Connecting…");
-    else endTransfer("Request declined.");
+    else endTransfer();
   };
 
   const cancel = () => {
     const transfer = transferRef.current;
     if (!transfer) return;
     send({ type: "transfer.cancel", transferId: transfer.id });
-    endTransfer("Transfer cancelled.");
+    endTransfer();
   };
 
   const download = (image: ReceivedImage, index: number) => {
     const extension = image.type.split("/")[1] ?? "img";
     const anchor = document.createElement("a");
     anchor.href = image.url;
-    anchor.download = `imageshare-${index + 1}.${extension}`;
+    anchor.download = `share-${index + 1}.${extension}`;
     anchor.click();
   };
 
@@ -811,243 +844,545 @@ export default function ImageShare() {
 
   // ---- Views ---------------------------------------------------------------
 
-  if (session.isPending) {
-    return <main className="shell">Checking session…</main>;
+  if (!sessionChecked) {
+    return (
+      <CenteredPage>
+        <AppLogo className="size-14" />
+        <Spinner className="size-5 text-muted-foreground" />
+      </CenteredPage>
+    );
   }
 
   if (typeof window !== "undefined" && !window.isSecureContext) {
     return (
-      <main className="shell">
-        <section className="card narrow">
-          <h1>ImageShare needs HTTPS</h1>
-          <p>
-            Open this page over https:// (or on localhost). Browsers only allow the
-            encryption and file checks ImageShare uses on secure pages.
-          </p>
-        </section>
-      </main>
+      <CenteredPage>
+        <Card className="w-full max-w-sm">
+          <CardHeader className="justify-items-center text-center">
+            <IconBubble className="mb-2 size-12 bg-destructive/10 text-destructive [&_svg]:size-6">
+              <ShieldAlertIcon />
+            </IconBubble>
+            <CardTitle className="text-lg">Share needs HTTPS</CardTitle>
+            <CardDescription className="text-balance">
+              Open this page over https:// (or on localhost). Browsers only allow the
+              encryption and file checks Share uses on secure pages.
+            </CardDescription>
+          </CardHeader>
+        </Card>
+      </CenteredPage>
     );
   }
 
   if (!session.data?.user) {
-    return (
-      <main className="shell">
-        <section className="card narrow">
-          <p className="eyebrow">Private, direct image sharing</p>
-          <h1>ImageShare</h1>
-          <p>
-            Sign in on each device you want to share between, such as your phone
-            and your computer. Images go straight from one to the other.
-          </p>
-          {codeMode && codeSent ? (
-            <form onSubmit={(event) => void verifyCode(event)}>
-              <label>
-                Sign-in code
-                <input
-                  autoComplete="one-time-code"
-                  inputMode="numeric"
-                  maxLength={6}
-                  pattern="[0-9]{6}"
-                  required
-                  value={code}
-                  onChange={(event) => setCode(event.target.value.replace(/\D/g, ""))}
-                />
-              </label>
-              <div className="actions">
-                <button disabled={submitting} type="submit">
-                  Sign in
-                </button>
-                <button
-                  className="secondary"
-                  onClick={() => {
-                    setCodeSent(false);
-                    setNotice("");
-                    setError("");
-                  }}
-                  type="button"
-                >
-                  Use a different email
-                </button>
-              </div>
-            </form>
-          ) : (
-            <form onSubmit={(event) => void requestSignIn(event)}>
-              <label>
-                Email address
-                <input
-                  autoComplete="email"
-                  required
-                  type="email"
-                  value={email}
-                  onChange={(event) => setEmail(event.target.value)}
-                />
-              </label>
-              <button disabled={submitting} type="submit">
-                {codeMode ? "Email me a sign-in code" : "Email me a sign-in link"}
-              </button>
-            </form>
-          )}
-          <p className="status muted">{notice}</p>
-          {error && (
-            <p className="error" role="alert">
-              {error}
-            </p>
-          )}
-          {!standalone && (
-            <button
-              className="link"
-              onClick={() => {
-                setPreferCode(!preferCode);
-                setCodeSent(false);
-                setNotice("");
-                setError("");
-              }}
-              type="button"
-            >
-              {preferCode ? "Sign in with an email link instead" : "Sign in with a code instead"}
-            </button>
-          )}
-        </section>
-      </main>
-    );
+    return <SignIn />;
   }
 
+  const user = session.data.user;
   const busy = Boolean(active);
   const selectedBytes = selected.reduce((sum, image) => sum + image.size, 0);
   const incomingBytes = incoming?.files.reduce((sum, file) => sum + file.size, 0) ?? 0;
+  const announcement = incoming
+    ? `${incoming.fromLabel} wants to send ${imagesLabel(incoming.files.length)}.`
+    : (outcome?.title ?? status);
 
   return (
-    <main className="shell">
-      <section className="card">
-        <div className="toolbar">
-          <div>
-            <p className="eyebrow">ImageShare</p>
-            <p className="muted small">
-              {session.data.user.email}
-              <br />
-              {selfLabel}
-              {connected ? "" : " · Connecting…"}
-            </p>
+    <div
+      className="flex min-h-svh flex-col"
+      // Images dropped anywhere on the page join the selection. Without this, a
+      // missed drop would open the file and lose this page's received images.
+      onDragLeave={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+          setDragging(false);
+        }
+      }}
+      onDragOver={(event) => {
+        event.preventDefault();
+        if (!busy && event.dataTransfer.types.includes("Files")) setDragging(true);
+      }}
+      onDrop={onDrop}
+    >
+      <header className="sticky top-0 z-30 border-b bg-background/80 backdrop-blur-md">
+        <div className="mx-auto flex h-14 w-full max-w-2xl items-center gap-2.5 px-4">
+          <AppLogo className="size-7" />
+          <span className="font-semibold tracking-tight">Share</span>
+          <div className="ml-auto flex items-center gap-1.5">
+            <ConnectionBadge connected={connected} />
+            <AccountMenu email={user.email} selfLabel={selfLabel} />
           </div>
-          <button className="secondary" onClick={() => void authClient.signOut()} type="button">
-            Sign out
-          </button>
         </div>
+      </header>
 
-        <p className="status" aria-live="polite">
-          {status}
+      <main className="mx-auto flex w-full max-w-2xl flex-1 flex-col gap-4 px-4 pt-5 pb-10 sm:pt-8">
+        <p aria-live="polite" className="sr-only">
+          {announcement}
         </p>
+
         {error && (
-          <p className="error" role="alert">
-            {error}
-          </p>
+          <Alert
+            className="animate-in fade-in-0 slide-in-from-top-1 has-data-[slot=alert-action]:pr-10"
+            variant="destructive"
+          >
+            <CircleAlertIcon />
+            <AlertDescription>{error}</AlertDescription>
+            <DismissButton onClick={() => setError("")} />
+          </Alert>
+        )}
+
+        {outcome && (
+          <Alert
+            className={cn(
+              "animate-in fade-in-0 slide-in-from-top-1 has-data-[slot=alert-action]:pr-10",
+              outcome.tone === "success" && "border-primary/25 bg-primary/5",
+            )}
+            // Announced through the live region above instead.
+            role={undefined}
+          >
+            {outcome.tone === "success" ? (
+              <CircleCheckIcon className="text-primary!" />
+            ) : (
+              <InfoIcon className="text-muted-foreground!" />
+            )}
+            <AlertTitle>{outcome.title}</AlertTitle>
+            {outcome.description && <AlertDescription>{outcome.description}</AlertDescription>}
+            <DismissButton onClick={() => setOutcome(undefined)} />
+          </Alert>
         )}
 
         {incoming && (
-          <section className="incoming" aria-live="assertive">
-            <h2>Incoming images</h2>
-            <p>
-              {incoming.fromLabel} wants to send {imagesLabel(incoming.files.length)},{" "}
-              {bytesLabel(incomingBytes)} in total. Nothing is sent until you accept.
-            </p>
-            <div className="actions">
-              <button onClick={() => respond(true)} type="button">
-                Accept
-              </button>
-              <button className="secondary" onClick={() => respond(false)} type="button">
-                Decline
-              </button>
-            </div>
-          </section>
-        )}
-        {active && !incoming && (
-          <button className="secondary" onClick={cancel} type="button">
-            Cancel transfer
-          </button>
-        )}
-
-        <h2>Send images</h2>
-        <label className="picker">
-          <span>
-            Choose up to {MAX_BATCH_FILES} images: JPEG, PNG, GIF, WebP, or HEIC, up to{" "}
-            {bytesLabel(MAX_IMAGE_BYTES)} each.
-          </span>
-          <input
-            accept="image/*"
-            disabled={busy}
-            multiple
-            onChange={(event) => void chooseImages(event)}
-            ref={fileInputRef}
-            type="file"
-          />
-        </label>
-        {selected.length > 0 && (
-          <p className="muted">
-            {imagesLabel(selected.length)} selected, {bytesLabel(selectedBytes)}. Choose a
-            device to send to.
-          </p>
-        )}
-
-        <h3>Your other devices</h3>
-        {devices.length === 0 ? (
-          <p className="muted">
-            {connected
-              ? "None yet. Open ImageShare on another device or browser and sign in with the same email."
-              : "Connecting…"}
-          </p>
-        ) : (
-          devices.map((device) => (
-            <div className="device" key={device.clientId}>
-              <div>
-                <p>{device.label}</p>
-                <p className="muted small">{DEVICE_STATUS_TEXT[device.status]}</p>
+          <Card className="shadow-lg ring-2 shadow-primary/10 ring-primary/50 animate-in fade-in-0 zoom-in-95">
+            <CardHeader>
+              <div className="flex items-start gap-3">
+                <IconBubble>
+                  <ArrowDownIcon />
+                </IconBubble>
+                <div className="min-w-0 space-y-1">
+                  <CardTitle>
+                    {incoming.fromLabel} wants to send you {imagesLabel(incoming.files.length)}
+                  </CardTitle>
+                  <CardDescription>
+                    {bytesLabel(incomingBytes)} in total. Nothing is sent until you accept.
+                  </CardDescription>
+                </div>
               </div>
-              <button
-                disabled={
-                  !connected || busy || selected.length === 0 || device.status !== "ready"
-                }
-                onClick={() => sendTo(device)}
-                type="button"
-              >
-                Send
-              </button>
-            </div>
-          ))
+            </CardHeader>
+            <CardFooter className="grid grid-cols-2 gap-2 sm:flex sm:justify-end">
+              <Button onClick={() => respond(false)} size="lg" type="button" variant="outline">
+                Decline
+              </Button>
+              <Button onClick={() => respond(true)} size="lg" type="button">
+                <DownloadIcon />
+                Accept
+              </Button>
+            </CardFooter>
+          </Card>
+        )}
+
+        {active && !incoming && (
+          <Card className="animate-in fade-in-0">
+            <CardHeader>
+              <div className="flex min-w-0 items-start gap-3">
+                <IconBubble>
+                  {progress === undefined ? (
+                    <Spinner />
+                  ) : active.direction === "send" ? (
+                    <ArrowUpIcon />
+                  ) : (
+                    <ArrowDownIcon />
+                  )}
+                </IconBubble>
+                <div className="min-w-0 space-y-1">
+                  <CardTitle>
+                    {active.direction === "send"
+                      ? `Sending ${imagesLabel(active.count)} to ${active.peerLabel}`
+                      : `Receiving ${imagesLabel(active.count)} from ${active.peerLabel}`}
+                  </CardTitle>
+                  <CardDescription>{status || "Connecting…"}</CardDescription>
+                </div>
+              </div>
+              <CardAction>
+                <Button onClick={cancel} size="sm" type="button" variant="ghost">
+                  Cancel
+                </Button>
+              </CardAction>
+            </CardHeader>
+            {progress !== undefined && (
+              <CardContent className="flex items-center gap-3">
+                <Progress aria-label="Transfer progress" className="h-2" value={progress} />
+                <span className="w-9 shrink-0 text-right text-xs text-muted-foreground tabular-nums">
+                  {Math.floor(progress)}%
+                </span>
+              </CardContent>
+            )}
+          </Card>
         )}
 
         {images.length > 0 && (
-          <>
-            <h2>Received images</h2>
-            <div className="image-grid">
-              {images.map((image, index) => (
-                <div className="received" key={image.url}>
-                  {image.previewable ? (
-                    // A local in-memory Blob URL, never a remote image.
-                    // eslint-disable-next-line @next/next/no-img-element
-                    <img alt={`Received image ${index + 1}`} src={image.url} />
-                  ) : (
-                    <p className="muted">Preview unavailable for {image.type}.</p>
-                  )}
-                  <p className="small">{bytesLabel(image.size)}</p>
-                  <button onClick={() => download(image, index)} type="button">
-                    Download
-                  </button>
-                </div>
-              ))}
-            </div>
-            <button className="secondary" onClick={clearImages} type="button">
-              Clear received images
-            </button>
-          </>
+          <Card className="sm:[--card-spacing:--spacing(6)]">
+            <CardHeader>
+              <CardTitle className="flex items-center gap-2">
+                Received
+                <Badge variant="secondary">{images.length}</Badge>
+              </CardTitle>
+              <CardDescription>
+                Kept only in this page until you close it.
+                <span className="hidden pointer-coarse:inline">
+                  {" "}
+                  Touch and hold an image to save it to your photos.
+                </span>
+              </CardDescription>
+              <CardAction>
+                <Button onClick={clearImages} size="sm" type="button" variant="ghost">
+                  <Trash2Icon />
+                  Clear
+                </Button>
+              </CardAction>
+            </CardHeader>
+            <CardContent>
+              <ul className="grid grid-cols-2 gap-3 sm:grid-cols-3">
+                {images.map((image, index) => (
+                  <li
+                    className="overflow-hidden rounded-lg border bg-card animate-in fade-in-0 zoom-in-95"
+                    key={image.url}
+                  >
+                    <div className="aspect-square bg-muted">
+                      {image.previewable ? (
+                        // A local in-memory Blob URL, never a remote image.
+                        // eslint-disable-next-line @next/next/no-img-element
+                        <img
+                          alt={`Received image ${index + 1}`}
+                          className="size-full object-cover"
+                          src={image.url}
+                        />
+                      ) : (
+                        <NoPreview type={image.type} />
+                      )}
+                    </div>
+                    <div className="flex items-center gap-2 py-1.5 pr-1.5 pl-3">
+                      <div className="min-w-0 flex-1 text-xs leading-tight">
+                        <p className="font-medium">{formatName(image.type)}</p>
+                        <p className="text-muted-foreground">{bytesLabel(image.size)}</p>
+                      </div>
+                      <Button
+                        aria-label={`Download image ${index + 1}`}
+                        onClick={() => download(image, index)}
+                        size="icon"
+                        title="Download"
+                        type="button"
+                        variant="ghost"
+                      >
+                        <DownloadIcon />
+                      </Button>
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            </CardContent>
+          </Card>
         )}
 
-        <p className="muted small footnote">
-          Images go directly between your devices over an encrypted WebRTC connection.
-          If a direct connection isn&apos;t possible, a relay forwards the encrypted
-          traffic. Images are never uploaded to or stored on the server, and received
-          images are kept only in this page until you close it.
-        </p>
-      </section>
-    </main>
+        <Card className="sm:[--card-spacing:--spacing(6)]">
+          <CardHeader>
+            <CardTitle className="flex items-center gap-2">
+              <StepNumber>1</StepNumber>
+              Choose images
+            </CardTitle>
+            <CardDescription>
+              Up to {MAX_BATCH_FILES} JPEG, PNG, GIF, WebP, or HEIC images:{" "}
+              {bytesLabel(MAX_IMAGE_BYTES)} each, {bytesLabel(MAX_BATCH_BYTES)} in total.
+            </CardDescription>
+            {selected.length > 0 && !busy && (
+              <CardAction>
+                <Button onClick={() => setSelected([])} size="sm" type="button" variant="ghost">
+                  Clear
+                </Button>
+              </CardAction>
+            )}
+          </CardHeader>
+          <CardContent>
+            {selected.length === 0 ? (
+              <label
+                className={cn(
+                  "flex cursor-pointer flex-col items-center justify-center gap-3 rounded-xl border-2 border-dashed border-input bg-muted/40 px-6 py-10 text-center transition-colors hover:border-primary/50 hover:bg-accent/60 has-focus-visible:border-ring has-focus-visible:ring-3 has-focus-visible:ring-ring/50",
+                  dragging && "border-primary bg-accent",
+                  busy && "pointer-events-none opacity-50",
+                )}
+              >
+                <input
+                  accept="image/*"
+                  className="sr-only"
+                  disabled={busy}
+                  multiple
+                  onChange={(event) => onFilesChosen(event, false)}
+                  type="file"
+                />
+                <IconBubble className="size-12 [&_svg]:size-6">
+                  <ImagePlusIcon />
+                </IconBubble>
+                <span className="space-y-0.5">
+                  <span className="block font-medium">Choose images</span>
+                  <span className="block text-sm text-muted-foreground pointer-coarse:hidden">
+                    or drop them here
+                  </span>
+                </span>
+              </label>
+            ) : (
+              <>
+                <ul
+                  className={cn(
+                    "grid grid-cols-3 gap-2 rounded-lg transition-shadow sm:grid-cols-5",
+                    dragging && "ring-2 ring-primary ring-offset-4 ring-offset-card",
+                  )}
+                >
+                  {selected.map((image) => (
+                    <li
+                      className="relative aspect-square overflow-hidden rounded-lg border bg-muted animate-in fade-in-0 zoom-in-95"
+                      key={image.id}
+                    >
+                      <SelectedThumb image={image} />
+                      {!busy && (
+                        <Button
+                          aria-label={`Remove ${image.file.name}`}
+                          className="absolute top-1 right-1 rounded-full shadow-sm"
+                          onClick={() => removeSelected(image.id)}
+                          size="icon-xs"
+                          type="button"
+                          variant="secondary"
+                        >
+                          <XIcon />
+                        </Button>
+                      )}
+                    </li>
+                  ))}
+                  {selected.length < MAX_BATCH_FILES && !busy && (
+                    <li>
+                      <label className="flex aspect-square cursor-pointer flex-col items-center justify-center gap-1 rounded-lg border-2 border-dashed border-input text-xs font-medium text-muted-foreground transition-colors hover:border-primary/50 hover:text-primary has-focus-visible:border-ring has-focus-visible:ring-3 has-focus-visible:ring-ring/50">
+                        <input
+                          accept="image/*"
+                          className="sr-only"
+                          multiple
+                          onChange={(event) => onFilesChosen(event, true)}
+                          type="file"
+                        />
+                        <PlusIcon className="size-5" />
+                        Add
+                      </label>
+                    </li>
+                  )}
+                </ul>
+                <p className="mt-3 text-sm text-muted-foreground">
+                  {imagesLabel(selected.length)} · {bytesLabel(selectedBytes)}
+                </p>
+              </>
+            )}
+          </CardContent>
+        </Card>
+
+        <Card className="sm:[--card-spacing:--spacing(6)]">
+          <CardHeader>
+            <CardTitle className="flex items-center gap-2">
+              <StepNumber>2</StepNumber>
+              Send to a device
+            </CardTitle>
+            <CardDescription>
+              {selected.length > 0
+                ? `Ready to send ${imagesLabel(selected.length)}, ${bytesLabel(selectedBytes)}.`
+                : "Choose images first, then pick where to send them."}
+            </CardDescription>
+          </CardHeader>
+          <CardContent>
+            {devices.length === 0 ? (
+              <Empty className="border border-dashed">
+                <EmptyHeader>
+                  <EmptyMedia variant="icon">
+                    {connected ? <MonitorSmartphoneIcon /> : <Spinner />}
+                  </EmptyMedia>
+                  <EmptyTitle>{connected ? "No other devices yet" : "Connecting…"}</EmptyTitle>
+                  {connected && (
+                    <EmptyDescription>
+                      Open Share on another device or browser and sign in as{" "}
+                      <span className="font-medium wrap-anywhere text-foreground">{user.email}</span>
+                      .
+                    </EmptyDescription>
+                  )}
+                </EmptyHeader>
+              </Empty>
+            ) : (
+              <ItemGroup className="gap-2">
+                {devices.map((device) => {
+                  const DeviceIcon = DEVICE_ICONS[deviceKind(device.label)];
+                  const canSend =
+                    connected && !busy && selected.length > 0 && device.status === "ready";
+                  return (
+                    <Item key={device.clientId} role="listitem" variant="outline">
+                      <ItemMedia className="size-10 rounded-lg bg-muted text-muted-foreground [&_svg]:size-5">
+                        <DeviceIcon />
+                      </ItemMedia>
+                      <ItemContent className="min-w-0">
+                        <ItemTitle>{device.label}</ItemTitle>
+                        <ItemDescription className="line-clamp-none text-xs">
+                          <span
+                            className={cn(
+                              "mr-1.5 inline-block size-1.5 rounded-full align-middle",
+                              DEVICE_STATUS_DOT[device.status],
+                            )}
+                          />
+                          {DEVICE_STATUS_TEXT[device.status]}
+                        </ItemDescription>
+                      </ItemContent>
+                      <ItemActions>
+                        <Button
+                          disabled={!canSend}
+                          onClick={() => sendTo(device)}
+                          type="button"
+                          variant={canSend ? "default" : "outline"}
+                        >
+                          <SendIcon />
+                          Send
+                        </Button>
+                      </ItemActions>
+                    </Item>
+                  );
+                })}
+              </ItemGroup>
+            )}
+          </CardContent>
+        </Card>
+
+        <footer className="mt-2 flex items-start gap-2.5 px-1 text-xs leading-relaxed text-muted-foreground">
+          <LockKeyholeIcon className="mt-0.5 size-3.5 shrink-0" />
+          <p>
+            Images go directly between your devices over an encrypted WebRTC connection. If
+            a direct connection isn&apos;t possible, a relay forwards the encrypted traffic.
+            Images are never uploaded to or stored on the server.
+          </p>
+        </footer>
+      </main>
+
+      {dragging && (
+        <div className="pointer-events-none fixed inset-0 z-40 flex items-center justify-center bg-background/70 p-6 backdrop-blur-sm animate-in fade-in-0">
+          <div className="flex flex-col items-center gap-3 rounded-2xl border-2 border-dashed border-primary bg-card px-10 py-8 text-center shadow-xl">
+            <IconBubble className="size-12 [&_svg]:size-6">
+              <ImagePlusIcon />
+            </IconBubble>
+            <p className="font-medium">Drop images to add them</p>
+          </div>
+        </div>
+      )}
+    </div>
   );
+}
+
+// ---- Presentational pieces ---------------------------------------------------
+
+const DEVICE_ICONS = {
+  phone: SmartphoneIcon,
+  tablet: TabletIcon,
+  computer: LaptopIcon,
+} as const;
+
+/** "image/jpeg" → "JPEG". */
+function formatName(type: ImageType) {
+  return (type.split("/")[1] ?? "image").toUpperCase();
+}
+
+function IconBubble({ className, children }: { className?: string; children: React.ReactNode }) {
+  return (
+    <div
+      className={cn(
+        "flex size-10 shrink-0 items-center justify-center rounded-full bg-primary/10 text-primary [&_svg]:size-5",
+        className,
+      )}
+    >
+      {children}
+    </div>
+  );
+}
+
+function StepNumber({ children }: { children: React.ReactNode }) {
+  return (
+    <span
+      aria-hidden
+      className="flex size-5 shrink-0 items-center justify-center rounded-full bg-primary text-[11px] font-semibold text-primary-foreground"
+    >
+      {children}
+    </span>
+  );
+}
+
+function DismissButton({ onClick }: { onClick: () => void }) {
+  return (
+    <AlertAction>
+      <Button aria-label="Dismiss" onClick={onClick} size="icon-xs" type="button" variant="ghost">
+        <XIcon />
+      </Button>
+    </AlertAction>
+  );
+}
+
+function ConnectionBadge({ connected }: { connected: boolean }) {
+  return (
+    <Badge className="h-6 gap-1.5 px-2 text-muted-foreground" variant="outline">
+      <span
+        className={cn(
+          "size-1.5 rounded-full",
+          connected ? "bg-primary" : "animate-pulse bg-amber-500",
+        )}
+      />
+      {connected ? "Online" : "Connecting"}
+    </Badge>
+  );
+}
+
+function AccountMenu({ email, selfLabel }: { email: string; selfLabel: string }) {
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>
+        <Button aria-label="Account" className="rounded-full" size="icon-lg" variant="ghost">
+          <Avatar>
+            <AvatarFallback className="bg-primary/10 font-semibold text-primary">
+              {email.charAt(0).toUpperCase()}
+            </AvatarFallback>
+          </Avatar>
+        </Button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="end" className="w-64">
+        <DropdownMenuLabel className="flex flex-col gap-0.5 px-2 py-1.5">
+          <span className="truncate text-sm font-medium text-foreground">{email}</span>
+          <span className="truncate font-normal">This device: {selfLabel}</span>
+        </DropdownMenuLabel>
+        <DropdownMenuSeparator />
+        <DropdownMenuItem onSelect={() => void authClient.signOut()}>
+          <LogOutIcon />
+          Sign out
+        </DropdownMenuItem>
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
+}
+
+function NoPreview({ type }: { type: ImageType }) {
+  return (
+    <div className="flex size-full flex-col items-center justify-center gap-1.5 p-2 text-center text-xs text-muted-foreground">
+      <FileImageIcon className="size-7" />
+      No preview for {formatName(type)}
+    </div>
+  );
+}
+
+/** A thumbnail of an image chosen for sending, read from the local file. */
+function SelectedThumb({ image }: { image: SelectedImage }) {
+  const previewable = PREVIEWABLE_TYPES.includes(image.type);
+  const [url, setUrl] = useState<string>();
+
+  useEffect(() => {
+    if (!previewable) return;
+    const objectUrl = URL.createObjectURL(image.file);
+    setUrl(objectUrl);
+    return () => URL.revokeObjectURL(objectUrl);
+  }, [image.file, previewable]);
+
+  if (!previewable) return <NoPreview type={image.type} />;
+  if (!url) return null;
+  // A local Blob URL for a file the user picked, never a remote image.
+  // eslint-disable-next-line @next/next/no-img-element
+  return <img alt={image.file.name} className="size-full object-cover" src={url} />;
 }
